@@ -1,5 +1,5 @@
-// @description Completes Discord quests on desktop and mobile (video, games, activities) with a Quests panel, live button and /quests command
-// @version 3.0.1
+// @description Completes Discord quests on desktop and mobile (video, games, activities) with a Quests board, Orb totals and ETAs
+// @version 3.1.0
 // @author port of Equicord's Questify by Etorix, adapted and extended for Sunbird
 // @permissions discord http
 // @enabled false
@@ -23,14 +23,15 @@
 
 "use strict";
 
-const VERSION = "3.0.1";
+const VERSION = "3.1.0";
 const TAG = "[questify-completer]";
 const log = phoenix.log;
 const ui = phoenix.ui;
 const MOBILE = phoenix.platform === "android" || phoenix.platform === "ios";
 const LOCATION = MOBILE ? 12 /* QUEST_HOME_MOBILE */ : 11 /* QUEST_HOME_DESKTOP */;
 const ICON = "res://ic_mana_quests_missions";
-const RUNNING_TINT = 0xff23a55a; // Discord green
+const TINT_RUNNING = 0xff23a55a; // green
+const TINT_CLAIM = 0xfff0b232;   // gold
 
 const S = phoenix.settings.define({
   risk: {
@@ -51,7 +52,7 @@ const S = phoenix.settings.define({
   autoComplete: {
     type: "switch",
     title: "Auto-complete",
-    description: "Start quests as soon as they're seen. Off: only when you press Start in the Quests panel.",
+    description: "Start quests as soon as they're seen. Off: only when you press Start on the Quests board.",
     default: true,
     onChange() { reingest(); },
   },
@@ -80,7 +81,7 @@ const S = phoenix.settings.define({
   rewards: {
     type: "multiselect",
     title: "Rewards",
-    description: "Only touch quests that give one of these. Pick none to allow all.",
+    description: "Only auto-complete quests that give one of these. Pick none to allow all.",
     options: [
       { value: "4", label: "Orbs" },
       { value: "3", label: "Collectibles" },
@@ -103,34 +104,37 @@ const S = phoenix.settings.define({
   },
   claim: {
     type: "switch",
-    title: "Claim rewards",
+    title: "Claim rewards automatically",
     description: "Claim when a quest completes. If Discord wants a captcha you're told to claim it yourself.",
     default: false,
   },
   scanEvery: {
     type: "number",
     title: "Check for new quests every (minutes)",
-    description: "0 only checks when you open the Quests page.",
+    description: "0 only checks when you open Discord's Quests page.",
     default: 30,
   },
-  buttons: {
-    type: "multiselect",
-    title: "Quests button",
-    description: "Where to put the button that opens the Quests panel and shows progress.",
-    options: [
-      { value: "serverList", label: "Server list (desktop)" },
-      { value: "header", label: "Chat header" },
-    ],
-    default: MOBILE ? ["header"] : ["serverList"],
-    onChange() { mountButtons(); },
+  headerButton: {
+    type: "switch",
+    title: "Quests button in the chat header",
+    description: "Opens the Quests board. Green while a quest runs, gold when there's something to claim.",
+    default: true,
+    onChange() { mountButton(); },
+  },
+  nowPlaying: {
+    type: "switch",
+    title: "Now-playing panel (desktop)",
+    description: "While a quest runs, shows it with a progress bar above your account. Gone when nothing runs.",
+    default: true,
+    onChange() { paintNowPlaying(true); },
   },
   notifications: {
     type: "switch",
     title: "Notifications",
-    description: "When a quest finishes or fails.",
+    description: "When a quest finishes or fails. Tapping one opens the Quests board.",
     default: true,
   },
-  panel: { type: "button", title: "Open Quests panel", onPress() { openPanel(); } },
+  board: { type: "button", title: "Open Quests board", onPress() { openBoard(); } },
 });
 
 // --- Task types -----------------------------------------------------------
@@ -149,12 +153,14 @@ const ORDER = [
   ...(MOBILE ? ["WATCH_VIDEO_ON_MOBILE", "WATCH_VIDEO"] : ["WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE"]),
   "PLAY_ACTIVITY", "ACHIEVEMENT_IN_ACTIVITY", "PLAY_ON_DESKTOP", "PLAY_ON_XBOX", "PLAY_ON_PLAYSTATION", "STREAM_ON_DESKTOP",
 ];
-const KIND_LABEL = { video: "video", play: "game", activity: "activity", stream: "stream", unsupported: "?" };
+const KIND_LABEL = { video: "🎬 Video", play: "🎮 Game", activity: "🕹️ Activity", stream: "📡 Stream", unsupported: "❓ Other" };
+const TYPE_SETTING = { video: "Video", play: "Games", activity: "Activities" };
 
 // --- State ----------------------------------------------------------------
 
 let generation = 0;   // bumped on unload / account switch; old loops see it and stop
 let uid = null;       // the account requests go out as
+let boosted = false;  // Nitro accounts get Discord's premium Orb payout
 let blockedUntil = 0; // quest-accept lockout, ms since epoch
 const entries = new Map(); // quest id -> what we know and are doing
 const latest = new Map();  // quest id -> newest quest object from Discord
@@ -169,10 +175,31 @@ const tasksOf = q => q?.config?.task_config_v2?.tasks ?? {};
 const status = q => q?.user_status ?? null;
 const expiry = q => Date.parse(q?.config?.expires_at ?? "") || Infinity;
 const rewardList = q => q?.config?.rewards_config?.rewards ?? [];
-const rewardText = q => rewardList(q).map(r => r?.messages?.name).filter(Boolean).join(", ");
 const key = k => `${k}:${uid ?? "anon"}`;
 const enabled = kind => (S.types ?? []).includes(kind);
 const isActive = e => e?.state === "running" || e?.state === "queued";
+const num = n => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+
+/** Orbs a quest pays this account: summed over every reward entry, the boosted figure for Nitro. */
+function orbsOf(q) {
+  let total = 0;
+  for (const r of rewardList(q)) {
+    const base = Number(r?.orb_quantity) || 0;
+    const premium = Number(r?.premium_orb_quantity) || 0;
+    let n = boosted && premium ? premium : base;
+    if (!n && Number(r?.type) === 4) n = Number(/([\d][\d,]*)\s*orbs?/i.exec(r?.messages?.name ?? "")?.[1]?.replace(/,/g, "")) || 0;
+    total += n;
+  }
+  return total;
+}
+
+/** "🔮 700 Orbs", or the first non-Orb reward's name. */
+function rewardLine(q) {
+  const orbs = orbsOf(q);
+  if (orbs) return `🔮 ${num(orbs)} Orbs`;
+  const other = rewardList(q).map(r => r?.messages?.name).find(Boolean);
+  return other ? `🎁 ${other}` : "";
+}
 
 /** The task to drive: the first one we're allowed to, else the first one at all (for the reason). */
 function pickTask(q) {
@@ -199,31 +226,31 @@ function fmt(sec) {
   sec = Math.max(0, Math.round(sec));
   if (sec < 60) return `${sec}s`;
   const m = Math.floor(sec / 60), s = sec % 60;
-  if (m < 60) return s ? `${m}m ${s}s` : `${m}m`;
-  return `${Math.floor(m / 60)}h ${m % 60}m`;
+  if (m < 60) return s && m < 2 ? `${m}m ${s}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return m % 60 ? `${h}h ${m % 60}m` : `${h}h`;
+  return h % 24 && h < 72 ? `${Math.floor(h / 24)}d ${h % 24}h` : `${Math.floor(h / 24)}d`;
 }
-
+const clock = sec => `${Math.floor(Math.max(0, sec) / 60)}:${String(Math.floor(Math.max(0, sec) % 60)).padStart(2, "0")}`;
 const pct = e => (e.target > 0 ? Math.min(100, Math.floor((e.done / e.target) * 100)) : 0);
-
-function bar(e, width = 10) {
-  const n = Math.round((pct(e) / 100) * width);
-  return "█".repeat(n) + "░".repeat(width - n) + ` ${pct(e)}%`;
-}
+const bar = (e, width = 12) => { const n = Math.round((pct(e) / 100) * width); return "▰".repeat(n) + "▱".repeat(width - n); };
 
 function ignored() { return phoenix.storage.get(key("ignored")) ?? []; }
 function setIgnored(list) { phoenix.storage.set(key("ignored"), list); }
-function stats() { return phoenix.storage.get(key("stats")) ?? { completed: 0, claimed: 0 }; }
-function bump(field) { const s = stats(); s[field] = (s[field] ?? 0) + 1; phoenix.storage.set(key("stats"), s); }
+function stats() { return phoenix.storage.get(key("stats")) ?? { completed: 0, claimed: 0, orbs: 0 }; }
+function bump(field, by = 1) { const s = stats(); s[field] = (s[field] ?? 0) + by; phoenix.storage.set(key("stats"), s); }
 
 function say(title, body) {
   if (!S.notifications) return;
-  try { ui.notify({ title, body, durationMs: 6000, onPress: openPanel }); }
+  try { ui.notify({ title, body, durationMs: 6000, onPress: openBoard }); }
   catch { ui.toast(body ? `${title}: ${body}` : title); }
 }
 
 // --- Cancellation-aware sleep and requests ----------------------------------
 
 class Stopped extends Error {}
+/** A failure retrying won't fix. */
+class Permanent extends Error {}
 
 function live(e) {
   return !e.cancelled && e.gen === generation && e.uid === uid && S.unlocked;
@@ -303,23 +330,63 @@ async function enroll(q, e) {
   return us?.enrolled_at ? us : (us?.user_status ?? us);
 }
 
-async function claim(q, e) {
+const CAPTCHA_HINT = "Discord asked for a captcha. Claim this one on Discord's own Quests page, where Discord can show it.";
+
+/**
+ * Claims a finished quest. Resolves to "ok", "captcha" or "error", and leaves
+ * the reason on the quest's card. A captcha is never answered here: that is
+ * Discord's own Claim button's job.
+ */
+async function claim(q, e, { quiet = false } = {}) {
   const platform = q?.config?.rewards_config?.platforms?.[0] ?? 0;
+  const card = entries.get(q.id);
   try {
     const body = { platform, location: LOCATION, is_targeted: false, metadata_raw: null, metadata_sealed: null, ...traffic(q) };
     const us = await post(`/quests/${q.id}/claim-reward`, body, e, { attempts: 2 });
     latest.set(q.id, { ...q, user_status: { ...(status(q) ?? {}), ...(us?.claimed_at ? us : {}), claimed_at: us?.claimed_at ?? new Date(Date.now()).toISOString() } });
+    if (card) card.claimError = null;
     bump("claimed");
+    bump("orbs", orbsOf(q));
     log.info(TAG, `claimed "${nameOf(q)}"`);
-    return true;
+    return "ok";
   } catch (err) {
     if (err instanceof Stopped) throw err;
-    const captcha = err?.body?.captcha_key || err?.body?.captcha_sitekey;
-    log.warn(TAG, `couldn't claim "${nameOf(q)}"`, captcha ? "(captcha)" : err?.message);
-    say("Claim it yourself", `${nameOf(q)}${captcha ? " needs a captcha" : ""}`);
-    return false;
+    const captcha = !!(err?.body?.captcha_key || err?.body?.captcha_sitekey);
+    const why = captcha ? CAPTCHA_HINT : `Couldn't claim: ${err?.message ?? String(err)}`;
+    if (card) card.claimError = why;
+    log.warn(TAG, `couldn't claim "${nameOf(q)}":`, captcha ? "captcha required" : err?.message, JSON.stringify(err?.body ?? null).slice(0, 300));
+    if (!quiet) say(captcha ? "Claim it on Discord's Quests page" : "Couldn't claim", `${nameOf(q)}${captcha ? ": Discord wants a captcha" : `: ${err?.message ?? ""}`}`);
+    return captcha ? "captcha" : "error";
   } finally {
-    refreshButtons();
+    refreshButtons(true);
+  }
+}
+
+/**
+ * A Claim press on the board. Closes the board first and keeps it closed until
+ * the claims settle, so nothing covers a captcha Discord might show; reopens it
+ * only if every claim went through.
+ */
+async function claimFromBoard(quests) {
+  try { page?.close(); } catch {}
+  page = null;
+  if (!quests.length) return;
+  ui.toast(quests.length > 1 ? `Claiming ${quests.length} quests…` : `Claiming ${nameOf(quests[0])}…`);
+  const results = [];
+  for (const [i, q] of quests.entries()) {
+    if (i) await phoenix.sleep(rand(1500, 3000));
+    results.push(await claim(q, { gen: generation, uid, cancelled: false }, { quiet: true }));
+  }
+  const ok = results.filter(r => r === "ok").length;
+  const captcha = results.filter(r => r === "captcha").length;
+  const orbs = quests.filter((q, i) => results[i] === "ok").reduce((s, q) => s + orbsOf(q), 0);
+  if (ok === quests.length) {
+    ui.toast(orbs ? `Claimed ${num(orbs)} Orbs` : ok > 1 ? `Claimed ${ok} quests` : "Claimed");
+    openBoard();
+  } else if (captcha) {
+    say("Claim on Discord's Quests page", `${captcha === 1 ? "Discord wants a captcha for this one" : `Discord wants a captcha for ${captcha} of them`}${ok ? `. Claimed ${ok}` : ""}. Open Quests in the DM list and press Claim there.`);
+  } else {
+    say("Couldn't claim", `${quests.length - ok} failed${ok ? `, ${ok} claimed` : ""}. The reason is on each card in the Quests board.`);
   }
 }
 
@@ -349,12 +416,12 @@ async function runVideo(q, e) {
       done = next;
       e.done = done;
       completed = !!us?.completed_at;
-      refreshButtons();
       if (completed) break;
     }
-    const pause = catchup && cap - done > 7 ? rand(2500, 4500) : rand(6000, 8500);
-    e.eta = catchup && cap - done > 7 ? (e.target - done) / 10 : e.target - done;
-    await nap(pause, e);
+    const fast = catchup && cap - done > 7;
+    e.eta = fast ? (e.target - done) / 10 : (e.target - done) * 1.05;
+    refreshButtons();
+    await nap(fast ? rand(2500, 4500) : rand(6000, 8500), e);
   }
   if (!completed) await post(`/quests/${q.id}/video-progress`, { timestamp: e.target }, e);
   e.done = e.target;
@@ -382,7 +449,7 @@ async function runHeartbeat(q, e, extra) {
 async function activityStreamKey(e) {
   const channels = await api("GET", "/users/@me/channels", null, e, { attempts: 3 });
   const dm = Array.isArray(channels) ? channels.find(c => c?.id && (c.type === 1 || c.type === 3)) : null;
-  if (!dm) throw new Error("needs at least one DM to anchor the activity");
+  if (!dm) throw new Permanent("needs at least one DM to anchor the activity");
   return `call:${dm.id}:1`;
 }
 
@@ -390,7 +457,7 @@ const SNOWFLAKE = /^[1-9]\d{4,19}$/;
 
 /** POST to the activity's own server. Only <numeric id>.discordsays.com/.proxy/acf/*. */
 async function discordSays(appId, path, body, headers) {
-  if (!SNOWFLAKE.test(appId) || !/^\/\.proxy\/acf\/[a-z/]+$/.test(path)) throw new Error("refusing an unexpected activity URL");
+  if (!SNOWFLAKE.test(appId) || !/^\/\.proxy\/acf\/[a-z/]+$/.test(path)) throw new Permanent("refusing an unexpected activity URL");
   const url = `https://${appId}.discordsays.com${path}`;
   const res = await phoenix.fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
   let json = null;
@@ -410,7 +477,7 @@ async function listGrants() {
 // remove the authorization again unless you'd already authorized that app.
 async function runAchievement(q, e) {
   const appId = appIdFor(q, e.task);
-  if (!appId || !SNOWFLAKE.test(appId)) throw new Error("quest has no activity app id");
+  if (!appId || !SNOWFLAKE.test(appId)) throw new Permanent("quest has no activity app id");
 
   // Snapshot first: without it we couldn't tell our grant from yours, so don't start.
   const before = new Set((await listGrants()).filter(g => String(g?.application?.id) === appId).map(g => g.id));
@@ -431,7 +498,7 @@ async function runAchievement(q, e) {
       ticket = typeof t?.ticket === "string" ? t.ticket : null;
     } catch (err) {
       if (err instanceof Stopped) throw err;
-      if (err?.status === 403 && err?.body?.code === 50165) throw new Error("the activity is age-gated or delisted");
+      if (err?.status === 403 && err?.body?.code === 50165) throw new Permanent("the activity is age-gated or delisted");
       log.warn(TAG, `no proxy ticket for ${appId}, trying without`, err?.message);
     }
 
@@ -474,7 +541,8 @@ async function run(e) {
   e.state = "running";
   e.error = null;
   e.startedAt = Date.now();
-  refreshButtons();
+  e.eta = estimate(e);
+  refreshButtons(true);
   try {
     if (!status(q)?.enrolled_at) {
       if (Date.now() < blockedUntil) {
@@ -502,7 +570,7 @@ async function run(e) {
     latest.set(q.id, { ...q, user_status: { ...(status(q) ?? {}), completed_at: new Date(Date.now()).toISOString() } });
     bump("completed");
     log.info(TAG, `finished "${e.name}"`);
-    const reward = rewardText(q);
+    const reward = rewardLine(q);
     say("Quest completed", reward ? `${e.name} → ${reward}` : e.name);
     if (S.claim) await claim(latest.get(q.id), e);
   } catch (err) {
@@ -510,6 +578,7 @@ async function run(e) {
       if (e.state === "running") e.state = "stopped";
     } else {
       e.state = "failed";
+      e.permanent = err instanceof Permanent;
       e.failedAt = Date.now();
       e.error = err?.message ?? String(err);
       log.error(TAG, `"${e.name}" failed:`, e.error);
@@ -539,18 +608,22 @@ function rewardAllowed(q) {
   return types.length === 0 || types.some(t => allow.includes(t));
 }
 
-/** Why a quest won't run, or null. `manual` is a Start press: it may accept the quest. */
+/**
+ * Why a quest won't run, as `{ code, text }`, or null. `manual` is a Start
+ * press: it may accept the quest and ignores the reward filter.
+ */
 function skipReason(q, picked, manual) {
   const us = status(q);
-  if (us?.claimed_at) return "claimed";
-  if (us?.completed_at) return "completed";
-  if (expiry(q) < Date.now()) return "expired";
-  if (ignored().includes(q.id)) return "skipped";
-  if (!picked || picked.kind === "unsupported") return `not supported (${picked?.name ?? "no task"})`;
-  if (picked.kind === "stream") return "needs a real Go Live with a viewer";
-  if (!enabled(picked.kind)) return `${KIND_LABEL[picked.kind]} quests are off`;
-  if (!manual && !rewardAllowed(q)) return "reward filtered";
-  if (!us?.enrolled_at && !S.autoEnroll && !manual) return "not accepted";
+  const r = (code, text) => ({ code, text });
+  if (us?.claimed_at) return r("claimed", "claimed");
+  if (us?.completed_at) return r("completed", "ready to claim");
+  if (expiry(q) < Date.now()) return r("expired", "expired");
+  if (ignored().includes(q.id)) return r("ignored", "skipped by you");
+  if (!picked || picked.kind === "unsupported") return r("unsupported", `not supported (${picked?.name ?? "no task"})`);
+  if (picked.kind === "stream") return r("stream", "stream quest: Go Live with someone watching");
+  if (!enabled(picked.kind)) return r("typeOff", `turn on ${TYPE_SETTING[picked.kind]} in Quest types`);
+  if (!manual && !rewardAllowed(q)) return r("filtered", "reward type filtered out in settings");
+  if (!us?.enrolled_at && !S.autoEnroll && !manual) return r("notAccepted", "not accepted yet");
   return null;
 }
 
@@ -567,17 +640,19 @@ function ingest(quests, { manual = false } = {}) {
 
     // We finished it but Discord still doesn't count it: say so instead of looping.
     if (prev?.state === "done" && !status(q)?.completed_at && !manual) {
-      if (Date.now() - (prev.finishedAt ?? 0) > 60000) { prev.state = "failed"; prev.failedAt = Date.now(); prev.error = "Discord didn't count it"; }
+      if (Date.now() - (prev.finishedAt ?? 0) > 60000) {
+        prev.state = "failed"; prev.permanent = true; prev.failedAt = Date.now(); prev.error = "Discord didn't count it";
+      }
       continue;
     }
-    if (prev?.state === "failed" && !manual && Date.now() - (prev.failedAt ?? 0) < RETRY_FAILED_AFTER) {
+    if (prev?.state === "failed" && !manual && (prev.permanent || Date.now() - (prev.failedAt ?? 0) < RETRY_FAILED_AFTER)) {
       prev.done = Math.max(prev.done, progressOf(status(q), prev.task));
       continue;
     }
 
     const picked = pickTask(q);
     const reason = skipReason(q, picked, manual);
-    const finished = reason === "completed" || reason === "claimed";
+    const finished = reason?.code === "completed" || reason?.code === "claimed";
     const e = {
       id: q.id,
       name: nameOf(q),
@@ -590,18 +665,20 @@ function ingest(quests, { manual = false } = {}) {
       uid,
       cancelled: false,
       state: finished ? "completed" : reason ? "skipped" : "queued",
-      error: finished ? null : reason,
+      reason: reason?.code ?? null,
+      error: finished ? null : reason?.text ?? null,
       claimTried: prev?.claimTried ?? false,
+      claimError: status(q)?.claimed_at ? null : prev?.claimError ?? null,
     };
     entries.set(q.id, e);
 
-    if (reason === "completed" && S.unlocked && S.claim && !e.claimTried) {
+    if (reason?.code === "completed" && S.unlocked && S.claim && !e.claimTried) {
       e.claimTried = true;
       claim(q, e).catch(() => {});
       continue;
     }
     if (!reason && S.unlocked && (S.autoComplete || manual)) queue.push(q.id);
-    else if (!reason) { e.state = "skipped"; e.error = S.unlocked ? "waiting for Start" : "locked"; }
+    else if (!reason) { e.state = "skipped"; e.reason = "start"; e.error = S.unlocked ? "ready to start" : "locked"; }
   }
   pump();
   refreshButtons(true);
@@ -630,7 +707,7 @@ function readBlock(data) {
   if (until && until > Date.now()) setBlocked(until);
 }
 
-/** Marks it stopped right away (so the panel shows it); its loop exits at the next check. */
+/** Marks it stopped right away (so the board shows it); its loop exits at the next check. */
 function stop(e, why) {
   if (!isActive(e)) return;
   e.cancelled = true;
@@ -660,7 +737,7 @@ function skip(id) {
   const list = ignored();
   if (!list.includes(id)) setIgnored([...list, id]);
   const e = entries.get(id);
-  if (e) { stop(e); e.state = "skipped"; e.error = "skipped"; }
+  if (e) { stop(e); e.state = "skipped"; e.reason = "ignored"; e.error = "skipped by you"; }
   refreshButtons(true);
 }
 
@@ -669,149 +746,241 @@ function unskip(id) {
   if (latest.has(id)) ingest([latest.get(id)]);
 }
 
-// --- Buttons ----------------------------------------------------------------
+function readyToClaim() { return byColumn().claim.map(e => latest.get(e.id)).filter(Boolean); }
 
-let mounted = { serverList: null, header: null };
-let lastLabel = "";
+// --- Estimates and grouping -------------------------------------------------
+
+/** Seconds a quest still needs, from where it is now. */
+function estimate(e) {
+  if (e.state === "running" && e.eta != null) return e.eta;
+  const remaining = Math.max(0, e.target - e.done);
+  if (e.task === "ACHIEVEMENT_IN_ACTIVITY") return 15;
+  if (e.kind !== "video") return remaining + 20;
+  const enrolledAt = Date.parse(status(latest.get(e.id))?.enrolled_at ?? "");
+  if (S.videoPace === "catchup" && enrolledAt) {
+    const ahead = Math.max(0, Math.min(remaining, (Date.now() - enrolledAt) / 1000 + 8 - e.done));
+    return ahead / 10 + (remaining - ahead) * 1.05;
+  }
+  return remaining * 1.05;
+}
+
+/** Entries sorted into the board's three columns (plus what isn't shown). */
+function byColumn() {
+  const claim = [], todo = [], needs = [];
+  for (const e of entries.values()) {
+    const q = latest.get(e.id);
+    if (e.reason === "expired" || status(q)?.claimed_at) continue;
+    if (e.state === "completed" || e.state === "done" || (status(q)?.completed_at && !isActive(e))) claim.push(e);
+    else if (e.state === "failed" ? !e.permanent : !(e.state === "skipped" && !["start", "notAccepted"].includes(e.reason))) todo.push(e);
+    else needs.push(e);
+  }
+  const rank = { running: 0, queued: 1, waiting: 2, stopped: 3, skipped: 4, failed: 5 };
+  todo.sort((a, b) => (rank[a.state] ?? 9) - (rank[b.state] ?? 9) || expiry(latest.get(a.id)) - expiry(latest.get(b.id)));
+  claim.sort((a, b) => orbsOf(latest.get(b.id)) - orbsOf(latest.get(a.id)));
+  return { claim, todo, needs };
+}
+
+/** Seconds until everything running or queued is done. */
+function etaAll(list) {
+  return list.filter(isActive).reduce((sum, e) => sum + estimate(e) + 5, 0);
+}
+
+// --- Chat header button + now-playing panel -----------------------------------
+
+let headerHandle = null;
+let panelHandle = null;
 let lastPaint = 0;
 
 function current() { return [...entries.values()].find(e => e.state === "running"); }
 
-function buttonLabel() {
-  if (!S.unlocked) return "Quests";
-  const r = current();
-  const queued = [...entries.values()].filter(e => e.state === "queued").length;
-  if (r) return `Quests · ${pct(r)}%${queued ? ` +${queued}` : ""}`;
-  const unclaimed = [...latest.values()].filter(q => status(q)?.completed_at && !status(q)?.claimed_at).length;
-  if (unclaimed) return `Quests · ${unclaimed} to claim`;
-  return "Quests";
-}
-
-/** Repaints labels and tint, at most every 2s unless forced. */
-function refreshButtons(force = false) {
-  const now = Date.now();
-  if (!force && now - lastPaint < 2000) return;
-  lastPaint = now;
-  const label = buttonLabel();
-  const running = !!current();
+function mountButton() {
+  try { headerHandle?.(); } catch {}
+  headerHandle = null;
+  if (!S.headerButton) return;
   try {
-    if (label !== lastLabel) mounted.serverList?.update({ label });
-    mounted.header?.update({ label, tint: running ? RUNNING_TINT : null });
-  } catch { /* button gone */ }
-  lastLabel = label;
-}
-
-function mountButtons() {
-  for (const k of Object.keys(mounted)) { try { mounted[k]?.(); } catch {} mounted[k] = null; }
-  lastLabel = "";
-  const want = S.buttons ?? [];
-  try {
-    if (want.includes("serverList") && ui.addServerListButton) {
-      mounted.serverList = ui.addServerListButton({ label: buttonLabel(), onPress: openPanel }) ?? null;
-    }
-  } catch (err) { log.warn(TAG, "no server list button on this build", String(err)); }
-  try {
-    if (want.includes("header")) {
-      mounted.header = ui.addHeaderButton({ icon: ICON, label: buttonLabel(), onPress: () => openPanel() });
-    }
+    headerHandle = ui.addHeaderButton({ icon: ICON, label: "Quests", onPress: () => openBoard() });
   } catch (err) { log.warn(TAG, "no header button on this build", String(err)); }
   refreshButtons(true);
 }
 
-// --- Quests panel -----------------------------------------------------------
-
-const STATE_ICON = { running: "▶️", queued: "⏳", waiting: "⏸️", done: "✅", completed: "✅", failed: "❌", stopped: "⏹️", skipped: "➖" };
-const STATE_RANK = { running: 0, queued: 1, waiting: 2, failed: 3, stopped: 4, skipped: 5, done: 6, completed: 7 };
-
-function headline() {
-  const st = stats();
-  const mode = !S.unlocked ? "Locked: turn on “I understand the risk” in the plugin's settings"
-    : S.autoComplete ? "Auto-complete on" : "Manual: press Start on a quest";
-  const lines = [mode, `${st.completed ?? 0} completed, ${st.claimed ?? 0} claimed`];
-  if (Date.now() < blockedUntil) lines.push(`Accepting quests is locked for ${fmt((blockedUntil - Date.now()) / 1000)}`);
-  return lines.join("\n");
+/** Repaints the button's tooltip and tint and the now-playing panel, at most every 2s unless forced. */
+function refreshButtons(force = false) {
+  const now = Date.now();
+  if (!force && now - lastPaint < 2000) return;
+  lastPaint = now;
+  const r = current();
+  const toClaim = byColumn().claim.length;
+  // The label is a tooltip on desktop and unseen on phones, so it can say a little more.
+  const label = r ? `Quests · ${pct(r)}%` : toClaim ? `Quests · ${toClaim} to claim` : "Quests";
+  try { headerHandle?.update({ label, tint: r ? TINT_RUNNING : toClaim ? TINT_CLAIM : null }); } catch { /* gone */ }
+  paintNowPlaying();
 }
 
-function detail(e) {
+function paintNowPlaying(force = false) {
+  if (!ui.addUserPanel) return;
+  const r = S.nowPlaying ? current() : null;
+  if (!r) { try { panelHandle?.update(null); } catch {} if (force && panelHandle && !S.nowPlaying) { try { panelHandle(); } catch {} panelHandle = null; } return; }
+  const q = latest.get(r.id);
+  const queued = [...entries.values()].filter(e => e.state === "queued").length;
+  const timed = r.task !== "ACHIEVEMENT_IN_ACTIVITY";
+  const panel = {
+    title: r.name,
+    subtitle: [rewardLine(q), KIND_LABEL[r.kind], queued ? `+${queued} queued` : ""].filter(Boolean).join("  ·  "),
+    progress: {
+      value: pct(r) / 100,
+      start: timed ? clock(r.done) : `${pct(r)}%`,
+      end: r.eta != null ? `-${clock(r.eta)}` : timed ? clock(r.target) : "",
+    },
+    buttons: [
+      { label: "Board", onPress: () => openBoard() },
+      { label: "Stop", onPress: () => { stop(r, "stopped"); refreshButtons(true); } },
+    ],
+  };
+  try {
+    if (panelHandle) panelHandle.update(panel);
+    else panelHandle = ui.addUserPanel(panel);
+  } catch (err) { log.warn(TAG, "no now-playing panel on this build", String(err)); }
+}
+
+// --- Quests board -----------------------------------------------------------
+
+function deadline(q) {
+  const left = (expiry(q) - Date.now()) / 1000;
+  if (!Number.isFinite(left)) return "";
+  return left < 86400 ? `⏰ ends in ${fmt(left)}` : `ends in ${fmt(left)}`;
+}
+
+function cardText(e, position) {
   const q = latest.get(e.id);
-  const parts = [KIND_LABEL[e.kind] ?? e.kind];
-  if (e.state === "running") parts.push(bar(e), e.eta != null ? `~${fmt(e.eta)} left` : "");
-  else if (e.state === "queued") parts.push("queued");
-  else if (e.state === "completed" || e.state === "done") parts.push(status(q)?.claimed_at ? "claimed" : "ready to claim");
-  else if (e.target) parts.push(`${pct(e)}%`);
-  if (e.error && !["done", "completed"].includes(e.state)) parts.push(e.error);
-  const reward = rewardText(q);
-  return parts.filter(Boolean).join(" · ") + (reward ? `\n${reward}` : "");
+  const top = [rewardLine(q), KIND_LABEL[e.kind], deadline(q)].filter(Boolean).join("  ·  ");
+  let line;
+  switch (e.state) {
+    case "running": line = `${bar(e)}  ${pct(e)}%${e.eta != null ? `  ·  ${fmt(e.eta)} left` : ""}`; break;
+    case "queued": line = `${position === 1 ? "Up next" : `#${position} in line`}  ·  ~${fmt(estimate(e))}`; break;
+    case "waiting": line = `Waiting: ${e.error}`; break;
+    case "stopped": line = `Stopped at ${pct(e)}%  ·  ~${fmt(estimate(e))} to go`; break;
+    case "failed": line = `Failed: ${e.error}`; break;
+    default: line = e.reason === "notAccepted" ? `Not accepted yet  ·  ~${fmt(estimate(e))}` : `Ready to start  ·  ~${fmt(estimate(e))}`;
+  }
+  return `${top}\n${line}`;
 }
 
-function questButtons(e) {
-  const q = latest.get(e.id);
-  const act = fn => () => { fn(); reopen(); };
-  const b = [];
-  if (isActive(e)) b.push({ label: "Stop", onPress: act(() => { stop(e, "stopped"); refreshButtons(true); }) });
-  else if (e.state === "completed" || e.state === "done") {
-    if (!status(q)?.claimed_at) b.push({ label: "Claim", onPress: act(() => claim(q, { gen: generation, uid, cancelled: false }).then(reopenIfOpen)) });
-  } else if (e.error !== "skipped") {
-    b.push({ label: e.state === "failed" ? "Retry" : "Start", onPress: act(() => start(e.id)) });
-  }
-  if (!["completed", "done"].includes(e.state)) {
-    if (ignored().includes(e.id)) b.push({ label: "Unskip", onPress: act(() => unskip(e.id)) });
-    else b.push({ label: "Skip", danger: true, onPress: act(() => skip(e.id)) });
-  }
-  return b;
-}
+const CARD_ICON = { running: "▶️", queued: "⏳", waiting: "⏸️", stopped: "⏹️", failed: "⚠️", skipped: "▫️" };
 
 let page = null;
+const act = fn => () => { const r = fn(); if (r?.then) r.then(redraw); else redraw(); };
 
-function sections() {
-  const list = [...entries.values()].sort((a, b) => (STATE_RANK[a.state] ?? 9) - (STATE_RANK[b.state] ?? 9) || expiry(latest.get(a.id)) - expiry(latest.get(b.id)));
-  const out = [{ type: "text", title: "Questify Completer", text: headline() }];
+function boardSections() {
+  const { claim: toClaim, todo, needs } = byColumn();
+  const st = stats();
+  const claimOrbs = toClaim.reduce((s, e) => s + orbsOf(latest.get(e.id)), 0);
+  const todoOrbs = todo.reduce((s, e) => s + orbsOf(latest.get(e.id)), 0);
+  const eta = etaAll(todo);
+  const out = [];
+
+  // Header: what's in it for you, and when it's done.
+  const lines = [];
+  const counts = [`🎁 ${toClaim.length} to claim`, `⚡ ${todo.length} in the queue`, `✋ ${needs.length} need${needs.length === 1 ? "s" : ""} you`];
+  lines.push(counts.join("   ·   "));
+  if (!S.unlocked) lines.push("🔒 Locked: turn on “I understand the risk” in the plugin's settings");
+  else if (!S.autoComplete) lines.push("✋ Manual mode: press Start on a quest");
+  else if (eta) lines.push(`⏱️ Everything queued is done in about ${fmt(eta)}`);
+  if (Date.now() < blockedUntil) lines.push(`⏳ Discord locked accepting quests for ${fmt((blockedUntil - Date.now()) / 1000)}`);
+  if (st.orbs) lines.push(`🏆 ${num(st.orbs)} Orbs claimed with this plugin so far`);
+  const grabs = claimOrbs + todoOrbs;
+  out.push({ type: "text", title: grabs ? `🔮 ${num(grabs)} Orbs up for grabs` : "Your quests", text: lines.join("\n") });
   out.push({
     type: "buttons",
     buttons: [
-      { label: "Check for quests", onPress: () => scan("panel", false).then(reopen) },
-      ...(list.some(isActive) ? [{ label: "Stop all", danger: true, onPress: () => { stopAll("panel"); reopen(); } }] : []),
+      ...(toClaim.length > 1 ? [{ label: `Claim all (${toClaim.length})`, onPress: () => claimFromBoard(readyToClaim()) }] : []),
+      { label: "Refresh", onPress: act(() => scan("board")) },
+      ...(todo.some(isActive) ? [{ label: "Stop all", danger: true, onPress: act(() => stopAll("board")) }] : []),
     ],
   });
-  if (!list.length) out.push({ type: "text", text: "No quests seen yet. Open Discord's Quests page or press Check for quests." });
-  const finished = [];
-  for (const e of list) {
-    const buttons = questButtons(e);
-    if (!buttons.length) { finished.push(e.name); continue; }
-    out.push({ type: "text", title: `${STATE_ICON[e.state] ?? ""} ${e.name}`, text: detail(e) });
-    out.push({ type: "buttons", buttons });
+
+  if (!entries.size) {
+    out.push({ type: "text", title: "Nothing here yet", text: S.unlocked ? "Open Discord's Quests page, or press Refresh." : "Turn on “I understand the risk”, then press Refresh." });
+    return out;
   }
-  if (finished.length) out.push({ type: "text", title: "Done", text: finished.join("\n") });
+
+  // 1. Ready to claim
+  if (toClaim.length) {
+    out.push({ type: "text", title: `🎁  READY TO CLAIM  ·  ${toClaim.length}`, text: claimOrbs ? `${num(claimOrbs)} Orbs waiting for you` : "Rewards waiting for you" });
+    for (const e of toClaim) {
+      const q = latest.get(e.id);
+      out.push({ type: "text", title: `✅ ${e.name}`, text: [rewardLine(q) || "Reward", e.claimError ? `⚠️ ${e.claimError}` : ""].filter(Boolean).join("\n") });
+      out.push({ type: "buttons", buttons: [{ label: e.claimError ? "Try again" : "Claim", onPress: () => claimFromBoard([q]) }] });
+    }
+  }
+
+  // 2. Queue
+  out.push({
+    type: "text",
+    title: `⚡  QUEUE  ·  ${todo.length}`,
+    text: todo.length ? (todoOrbs ? `${num(todoOrbs)} Orbs on the way` : "Rewards on the way") : "Nothing to do right now",
+  });
+  let position = 0;
+  for (const e of todo) {
+    if (e.state === "queued") position++;
+    out.push({ type: "text", title: `${CARD_ICON[e.state] ?? ""} ${e.name}`, text: cardText(e, position) });
+    const b = [];
+    if (isActive(e)) b.push({ label: "Stop", onPress: act(() => stop(e, "stopped")) });
+    else b.push({ label: e.state === "failed" ? "Retry" : e.reason === "notAccepted" ? "Accept & start" : "Start", onPress: act(() => start(e.id)) });
+    b.push({ label: "Skip", danger: true, onPress: act(() => skip(e.id)) });
+    out.push({ type: "buttons", buttons: b });
+  }
+
+  // 3. Needs you: one compact list, with Unskip for the ones you skipped.
+  if (needs.length) {
+    out.push({
+      type: "text",
+      title: `✋  NEEDS YOU  ·  ${needs.length}`,
+      text: needs.map(e => `• ${e.name}  —  ${e.error ?? "can't auto-complete"}`).join("\n"),
+    });
+    const unskips = needs.filter(e => e.reason === "ignored");
+    if (unskips.length) {
+      out.push({ type: "buttons", buttons: unskips.map(e => ({ label: `Unskip ${e.name.length > 22 ? e.name.slice(0, 21) + "…" : e.name}`, onPress: act(() => unskip(e.id)) })) });
+    }
+  }
   return out;
 }
 
-function openPanel() {
+function openBoard() {
   try { page?.close(); } catch {}
   try {
-    page = ui.openPage({ title: "Quests", sections: sections() });
+    page = ui.openPage({ title: "Quests", sections: boardSections() });
   } catch (err) {
     log.warn(TAG, "openPage unavailable, showing a sheet", String(err));
-    ui.showSheet({ title: "Quests", text: statusText() });
+    page = null;
+    ui.showSheet({ title: "Quests", text: statusText().replace(/\*\*|-# /g, "") });
   }
 }
-function reopen() { openPanel(); }
-function reopenIfOpen() { if (page) openPanel(); }
+function redraw() { if (page) openBoard(); }
 
 // --- /quests ----------------------------------------------------------------
 
 function statusText() {
-  const list = [...entries.values()].sort((a, b) => (STATE_RANK[a.state] ?? 9) - (STATE_RANK[b.state] ?? 9));
-  const lines = [`**Questify Completer**\n-# ${headline().replace(/\n/g, " · ")}`];
-  if (!list.length) lines.push("No quests seen yet. Open the Quests page or run `/quests run`.");
-  for (const e of list) {
-    let line = `${STATE_ICON[e.state] ?? "•"} **${e.name}**`;
-    if (isActive(e) || e.state === "stopped" || e.state === "failed") {
-      line += `  \`${bar(e)}\``;
-      if (e.state === "running" && e.eta != null) line += ` ~${fmt(e.eta)} left`;
-    }
-    if (e.error && !["done", "completed"].includes(e.state)) line += `\n-# ${e.error}`;
-    lines.push(line);
+  const { claim: toClaim, todo, needs } = byColumn();
+  const eta = etaAll(todo);
+  const grabs = [...toClaim, ...todo].reduce((s, e) => s + orbsOf(latest.get(e.id)), 0);
+  const lines = [`**Quests**${grabs ? ` — 🔮 ${num(grabs)} Orbs up for grabs` : ""}${eta ? `, done in ~${fmt(eta)}` : ""}`];
+  if (!S.unlocked) lines.push("-# Locked: turn on “I understand the risk” in the plugin's settings");
+  if (toClaim.length) {
+    lines.push(`\n🎁 **Ready to claim** (${toClaim.length})`);
+    for (const e of toClaim) lines.push(`• ${e.name}  ${rewardLine(latest.get(e.id))}`);
   }
+  if (todo.length) {
+    lines.push(`\n⚡ **Queue** (${todo.length})`);
+    for (const e of todo) {
+      const extra = e.state === "running" ? `\`${bar(e, 10)}\` ${pct(e)}%${e.eta != null ? `, ${fmt(e.eta)} left` : ""}` : e.state === "failed" ? `failed: ${e.error}` : e.state === "queued" ? `~${fmt(estimate(e))}` : e.error ?? e.state;
+      lines.push(`${CARD_ICON[e.state] ?? "•"} ${e.name}  ${rewardLine(latest.get(e.id))}\n-# ${extra}`);
+    }
+  }
+  if (needs.length) {
+    lines.push(`\n✋ **Needs you** (${needs.length})`);
+    for (const e of needs) lines.push(`• ${e.name}\n-# ${e.error ?? "can't auto-complete"}`);
+  }
+  if (!entries.size) lines.push("No quests seen yet. Open the Quests page or run `/quests run`.");
   return lines.join("\n");
 }
 
@@ -832,10 +1001,11 @@ phoenix.commands.register({
   description: "Questify Completer",
   icon: ICON,
   subcommands: [
-    { name: "panel", description: "Open the Quests panel" },
-    { name: "status", description: "Show quests and their progress here" },
+    { name: "board", description: "Open the Quests board" },
+    { name: "status", description: "Show your quests here" },
     { name: "run", description: "Check for quests and start now" },
     { name: "stop", description: "Stop everything" },
+    { name: "claim", description: "Claim every finished quest" },
     { name: "start", description: "Start one quest now", options: questOption(() => [...latest.values()]) },
     { name: "skip", description: "Never auto-complete this quest", options: questOption(() => [...latest.values()]) },
     { name: "unskip", description: "Allow a skipped quest again", options: questOption(() => ignored().map(id => latest.get(id) ?? { id })) },
@@ -846,13 +1016,24 @@ phoenix.commands.register({
     const arg = ctx.options?.quest ?? words.slice(1).join(" ");
     const all = [...latest.values()];
     switch (sub) {
-      case "panel": openPanel(); return;
+      case "board": case "panel": openBoard(); return;
       case "run": {
         if (!S.unlocked) return void ctx.reply("Locked. Turn on “I understand the risk” in the plugin's settings first.");
         const ok = await scan("command", true);
         return void ctx.reply(ok ? statusText() : "Couldn't reach Discord's quest list. Open the Quests page once, then try again.");
       }
       case "stop": stopAll("command"); return void ctx.reply("Stopped. `/quests run` starts again.");
+      case "claim": {
+        const ready = readyToClaim();
+        if (!ready.length) return void ctx.reply("Nothing to claim right now.");
+        const results = [];
+        for (const [i, q] of ready.entries()) {
+          if (i) await phoenix.sleep(rand(1500, 3000));
+          results.push(await claim(q, { gen: generation, uid, cancelled: false }, { quiet: true }));
+        }
+        const lines = ready.map((q, i) => `${results[i] === "ok" ? "✅" : "⚠️"} ${nameOf(q)}${results[i] === "ok" ? `  ${rewardLine(q)}` : `\n-# ${entries.get(q.id)?.claimError ?? "couldn't claim"}`}`);
+        return void ctx.reply(lines.join("\n"));
+      }
       case "start": {
         const q = findQuest(arg, all);
         if (!q) return void ctx.reply(`No quest matches “${arg}”.`);
@@ -887,6 +1068,14 @@ phoenix.discord.onResponse({ method: "GET", pathPrefix: "/quests/@me" }, res => 
   if (Array.isArray(data.quests)) ingest(data.quests);
 });
 
+async function learnAccount() {
+  try {
+    const me = await phoenix.discord.me();
+    boosted = Number(me?.premium_type) > 0;
+    return me?.id ? String(me.id) : null;
+  } catch { return null; }
+}
+
 function resetForAccount(newUid) {
   generation++;
   stopAll("account switch");
@@ -899,9 +1088,10 @@ function resetForAccount(newUid) {
 }
 
 try {
-  phoenix.onAccountSwitch(id => {
+  phoenix.onAccountSwitch(async id => {
     if (String(id) === uid) return;
     resetForAccount(String(id));
+    await learnAccount();
     background(generation);
     scan("account switch");
   });
@@ -910,7 +1100,8 @@ try {
 phoenix.onUnload(() => {
   generation++;
   stopAll("unload");
-  for (const k of Object.keys(mounted)) { try { mounted[k]?.(); } catch {} }
+  try { headerHandle?.(); } catch {}
+  try { panelHandle?.(); } catch {}
   try { page?.close(); } catch {}
 });
 
@@ -928,19 +1119,16 @@ async function background(gen) {
   }
 }
 
-mountButtons();
+mountButton();
 
 (async () => {
-  try {
-    const me = await phoenix.discord.me();
-    const id = me?.id ? String(me.id) : null;
-    if (id && uid === null) {
-      uid = id;
-      for (const e of entries.values()) e.uid = id;
-    } else if (id && id !== uid) {
-      resetForAccount(id);
-    }
-  } catch { /* not signed in yet */ }
+  const id = await learnAccount();
+  if (id && uid === null) {
+    uid = id;
+    for (const e of entries.values()) e.uid = id;
+  } else if (id && id !== uid) {
+    resetForAccount(id);
+  }
   blockedUntil = Math.max(blockedUntil, Number(phoenix.storage.get(key("blockedUntil"))) || 0);
   log.info(TAG, `loaded v${VERSION} on ${phoenix.platform}`);
   background(generation);

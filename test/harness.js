@@ -9,7 +9,7 @@ const PLUGIN = fs.readFileSync(process.argv[2], "utf8");
 const T0 = Date.parse("2026-12-11T12:00:00Z");
 const iso = ms => new Date(ms).toISOString();
 
-function makeWorld({ settings = {}, platform = "linux", quests, blockedUntil = null, inject = {}, grants = [], ageGated = [], acfCountsIt = true, dms = [{ id: "555", type: 1 }] }) {
+function makeWorld({ settings = {}, platform = "linux", quests, blockedUntil = null, inject = {}, grants = [], ageGated = [], acfCountsIt = true, dms = [{ id: "555", type: 1 }], premium = 0 }) {
   let now = T0;
   const timers = [];
   const log = [];
@@ -17,7 +17,7 @@ function makeWorld({ settings = {}, platform = "linux", quests, blockedUntil = n
   const fetches = [];
   const notes = [];
   const storage = new Map();
-  const buttons = { serverList: [], header: [] };
+  const buttons = { serverList: [], header: [], panels: [] };
   let page = null;
   let responseHook = null, unload = null, accountSwitch = null, command = null, schema = null;
   const overrides = { ...settings };
@@ -160,6 +160,13 @@ function makeWorld({ settings = {}, platform = "linux", quests, blockedUntil = n
       notify: o => { notes.push({ at: now, ...o }); return () => {}; },
       addServerListButton: button("serverList"),
       addHeaderButton: button("header"),
+      addUserPanel: panel => {
+        const h = { history: [panel], current: panel, removed: false };
+        buttons.panels.push(h);
+        const handle = () => { h.removed = true; h.current = null; };
+        handle.update = p => { h.current = p; h.history.push(p); };
+        return handle;
+      },
       openPage: o => { page = { ...o, open: true }; const p = page; return { close: () => { p.open = false; } }; },
       showSheet: async () => -1,
     },
@@ -169,7 +176,7 @@ function makeWorld({ settings = {}, platform = "linux", quests, blockedUntil = n
     onAccountSwitch: f => { accountSwitch = f; },
     fetch: async (url, init) => activity(url, init),
     discord: {
-      me: async () => ({ id: currentUser }),
+      me: async () => ({ id: currentUser, premium_type: premium }),
       get: async path => handle("GET", path),
       delete: async path => handle("DELETE", path),
       post: async (path, body) => handle("POST", path, body),
@@ -210,18 +217,26 @@ function makeWorld({ settings = {}, platform = "linux", quests, blockedUntil = n
       await flush();
       return out;
     },
-    /** Presses a button on the open Quests page: a global one, or one under the quest named `quest`. */
+    /** Presses a button on the open board: under the card titled with `quest`, or anywhere. */
     async pressPage(label, quest) {
-      assert.ok(page?.open, "panel is open");
+      assert.ok(page?.open, "board is open");
       const s = page.sections;
-      let i = 0;
-      if (quest) { i = s.findIndex(x => x.type === "text" && x.title?.includes(quest)); assert.ok(i >= 0, `quest ${quest} on page`); i++; }
-      const sec = s.slice(i).find(x => x.type === "buttons");
-      const b = sec?.buttons.find(x => x.label === label);
-      assert.ok(b, `button ${label}${quest ? ` for ${quest}` : ""}; have ${JSON.stringify(sec?.buttons.map(x => x.label))}`);
+      let b;
+      if (quest) {
+        const i = s.findIndex(x => x.type === "text" && x.title?.includes(quest));
+        assert.ok(i >= 0, `card for ${quest} on the board`);
+        const sec = s.slice(i + 1).find(x => x.type === "buttons");
+        b = sec?.buttons.find(x => x.label === label);
+        assert.ok(b, `button ${label} for ${quest}; have ${JSON.stringify(sec?.buttons.map(x => x.label))}`);
+      } else {
+        b = s.filter(x => x.type === "buttons").flatMap(x => x.buttons).find(x => x.label === label);
+        assert.ok(b, `button ${label}; have ${JSON.stringify(s.filter(x => x.type === "buttons").flatMap(x => x.buttons.map(y => y.label)))}`);
+      }
       b.onPress();
       await flush();
     },
+    /** The board as plain text, top to bottom. */
+    boardText() { return (page?.sections ?? []).map(x => x.type === "buttons" ? `[${x.buttons.map(b => b.label).join("] [")}]` : `${x.title ?? ""}\n${x.text ?? ""}`).join("\n"); },
     setting(k, v) { overrides[k] = v; schema[k].onChange?.(v); },
     pressSetting(k) { schema[k].onPress(); },
     async switchAccount(id) { currentUser = id; accountSwitch(id); await flush(); },
@@ -229,7 +244,7 @@ function makeWorld({ settings = {}, platform = "linux", quests, blockedUntil = n
   };
 }
 
-function quest(id, { task = "WATCH_VIDEO", target = 60, enrolledAgo = null, expiresIn = 86400e3, completed = false, claimed = false, reward = 4, name, app } = {}) {
+function quest(id, { task = "WATCH_VIDEO", target = 60, enrolledAgo = null, expiresIn = 86400e3, completed = false, claimed = false, reward = 4, name, app, orbs = 700 } = {}) {
   const user_status = enrolledAgo == null ? null : { enrolled_at: iso(T0 - enrolledAgo * 1000), progress: {} };
   if (completed) { user_status.completed_at = iso(T0 - 1000); user_status.progress[task] = { value: target }; }
   if (claimed) user_status.claimed_at = iso(T0 - 500);
@@ -240,7 +255,7 @@ function quest(id, { task = "WATCH_VIDEO", target = 60, enrolledAgo = null, expi
       expires_at: iso(T0 + expiresIn),
       application: { id: "legacy" + id, name: "App " + id },
       messages: { quest_name: name ?? `Quest ${id}` },
-      rewards_config: { platforms: [0], rewards: [{ type: reward, messages: { name: `Reward ${id}` } }] },
+      rewards_config: { platforms: [0], rewards: [reward === 4 ? { type: 4, orb_quantity: orbs, premium_orb_quantity: Math.round(orbs * 1.2), messages: { name: `${orbs} Orbs` } } : { type: reward, messages: { name: `Reward ${id}` } }] },
       task_config_v2: { tasks: { [task]: taskConf } },
     },
     user_status,
@@ -318,7 +333,7 @@ const SUNBIRD_PERMISSIONS = ["gateway", "rewrite", "gateway-send", "discord", "d
 
     for (const id of ["1", "2", "3", "5"]) assert.ok(st(w, id).claimed_at, `quest ${id} claimed`);
     assert.strictEqual(posts(w, /\/quests\/(4|6|7)\//).length, 0, "stream/expired/filtered untouched");
-    assert.ok(/needs a real Go Live/.test(mid), "stream quest explains itself");
+    assert.ok(/Go Live with someone watching/.test(mid), "stream quest explains itself");
     assert.ok(!["1", "2", "3"].some(id => st(w, id).flagged), "never tripped the too-fast check");
     const work = posts(w, /video-progress|heartbeat/).map(r => r.path.split("/")[2]);
     assert.deepStrictEqual(work.filter((id, i) => id !== work[i - 1]), ["2", "1", "3"], "soonest expiry first, no interleaving");
@@ -401,7 +416,7 @@ const SUNBIRD_PERMISSIONS = ["gateway", "rewrite", "gateway-send", "discord", "d
     await w.clientFetchesQuests();
     await w.advance(60e3);
     assert.strictEqual(w.requests.filter(r => /oauth2/.test(r.path)).length, 0);
-    assert.ok(/activity quests are off/.test(await w.cmd("status")));
+    assert.ok(/turn on Activities in Quest types/.test(await w.cmd("status")));
   });
 
   await test("PLAY_ACTIVITY heartbeats anchor to a real DM", async () => {
@@ -425,44 +440,151 @@ const SUNBIRD_PERMISSIONS = ["gateway", "rewrite", "gateway-send", "discord", "d
     assert.ok(/didn't count it/.test(await w.cmd("status")));
   });
 
-  await test("panel: manual mode, Start button, live server-list label", async () => {
+  await test("board: Ready to claim → Queue → Needs you, with Orbs and ETA in the header", async () => {
+    const w = makeWorld({
+      quests: [
+        quest("1", { task: "STREAM_ON_DESKTOP", target: 60, enrolledAgo: 0, name: "Stream it" }),
+        quest("2", { enrolledAgo: 0, target: 120, orbs: 500, name: "Video A" }),
+        quest("3", { completed: true, enrolledAgo: 100, orbs: 300, name: "Finished one" }),
+        quest("4", { enrolledAgo: 0, target: 60, orbs: 200, name: "Video B", expiresIn: 2 * 86400e3 }),
+        quest("5", { enrolledAgo: 0, expiresIn: -1000, name: "Old expired" }),
+      ],
+      settings: ON,
+    });
+    await w.clientFetchesQuests();
+    await w.advance(5e3);
+    w.pressSetting("board");
+    const t = w.boardText();
+    const claimAt = t.indexOf("READY TO CLAIM"), queueAt = t.indexOf("QUEUE"), needsAt = t.indexOf("NEEDS YOU");
+    assert.ok(claimAt >= 0 && claimAt < queueAt && queueAt < needsAt, `column order:\n${t}`);
+    assert.ok(/🔮 1,000 Orbs up for grabs/.test(t), `header orbs (300 + 500 + 200):\n${t}`);
+    assert.ok(/1 to claim/.test(t) && /2 in the queue/.test(t) && /1 needs you/.test(t), t);
+    assert.ok(/Everything queued is done in about \d/.test(t), "total ETA");
+    assert.ok(/Up next/.test(t), "queue position shown");
+    assert.ok(/Stream it\s+—\s+stream quest: Go Live/.test(t), "needs-you reason");
+    assert.ok(!/Old expired/.test(t), "expired quests hidden");
+    assert.ok(/▰/.test(t), "progress bar on the running card");
+    console.log("\n--- the board ---\n" + t + "\n");
+  });
+
+  await test("board: Nitro accounts see the boosted Orb payout", async () => {
+    const w = makeWorld({ quests: [quest("1", { enrolledAgo: 0, target: 60, orbs: 700 })], settings: ON, premium: 2 });
+    await w.clientFetchesQuests();
+    await w.advance(1e3);
+    w.pressSetting("board");
+    assert.ok(/🔮 840 Orbs up for grabs/.test(w.boardText()), w.boardText());
+  });
+
+  await test("board: manual mode, Start, Stop, and the header button tooltip", async () => {
     const w = makeWorld({ quests: [quest("1", { enrolledAgo: 0, target: 120, name: "Manual video" })], settings: { ...ON, autoComplete: false } });
     await w.clientFetchesQuests();
     await w.advance(30e3);
     assert.strictEqual(posts(w, /./).length, 0, "manual mode waits");
-    w.pressSetting("panel");
-    assert.ok(w.page.sections.some(s => s.type === "text" && /waiting for Start/.test(s.text)));
+    w.pressSetting("board");
+    assert.ok(/Ready to start/.test(w.boardText()) && /Manual mode/.test(w.boardText()));
     await w.pressPage("Start", "Manual video");
     await w.advance(40e3);
-    const sl = w.buttons.serverList[0];
-    assert.ok(/Quests · \d+%/.test(sl.label), `label while running: ${sl.label}`);
-    assert.ok(w.page.open, "panel refreshed and still open");
+    const hb = w.buttons.header[0];
+    assert.ok(/^Quests · \d+%$/.test(hb.label), `tooltip while running: ${hb.label}`);
+    assert.strictEqual(hb.tint, 0xff23a55a, "green while running");
+    assert.ok(w.page.open, "board redrawn and still open");
     await w.pressPage("Stop", "Manual video");
     const n = posts(w, /./).length;
     await w.advance(60e3);
-    assert.strictEqual(posts(w, /./).length, n, "Stop from the panel works");
+    assert.strictEqual(posts(w, /./).length, n, "Stop from the board works");
     await w.pressPage("Start", "Manual video");
     await w.advanceUntil(() => st(w, "1").completed_at, 3600e3);
     await w.advance(5e3);
-    assert.ok(st(w, "1").completed_at);
-    assert.strictEqual(sl.label, "Quests · 1 to claim");
+    assert.strictEqual(hb.label, "Quests · 1 to claim");
+    assert.strictEqual(hb.tint, 0xfff0b232, "gold when there's something to claim");
+    assert.strictEqual(w.buttons.serverList.length, 0, "no server-list pill any more");
   });
 
-  await test("panel: Skip and Claim buttons", async () => {
-    const w = makeWorld({ quests: [quest("1", { enrolledAgo: 0, target: 600, name: "Skip me" }), quest("2", { completed: true, enrolledAgo: 100, name: "Claim me" })], settings: ON });
+  await test("board: Claim closes the board, claims, and reopens it", async () => {
+    const w = makeWorld({ quests: [quest("1", { completed: true, enrolledAgo: 100, orbs: 700, name: "Claim me" })], settings: ON });
+    await w.clientFetchesQuests();
+    w.pressSetting("board");
+    await w.pressPage("Claim", "Claim me");
+    await w.advance(5e3);
+    assert.ok(st(w, "1").claimed_at, "claimed");
+    assert.ok(w.notes.some(n => n.toast === "Claimed 700 Orbs"));
+    assert.ok(w.page.open, "board back after a successful claim");
+    assert.ok(!/READY TO CLAIM/.test(w.boardText()), "claimed quest left the board");
+    assert.ok(/700 Orbs claimed with this plugin/.test(w.boardText()));
+  });
+
+  await test("board: a captcha leaves the board closed and says where to claim", async () => {
+    const w = makeWorld({
+      quests: [quest("1", { completed: true, enrolledAgo: 100, name: "Captcha one" })],
+      settings: ON,
+      inject: { "claim-reward": { status: 400, body: { captcha_key: ["captcha-required"], captcha_sitekey: "site", captcha_service: "hcaptcha" } } },
+    });
+    await w.clientFetchesQuests();
+    w.pressSetting("board");
+    await w.pressPage("Claim", "Captcha one");
+    await w.advance(5e3);
+    assert.ok(!st(w, "1").claimed_at);
+    assert.ok(!w.page.open, "board stays closed so nothing covers Discord's captcha");
+    assert.ok(w.notes.some(n => /Claim on Discord's Quests page/.test(n.title ?? "")), JSON.stringify(w.notes));
+    assert.strictEqual(posts(w, /claim-reward/).length, 1, "no retry loop against a captcha");
+    w.pressSetting("board");
+    assert.ok(/Discord asked for a captcha/.test(w.boardText()), "reason stays on the card");
+    await w.clientFetchesQuests();
+    w.pressSetting("board");
+    assert.ok(/Discord asked for a captcha/.test(w.boardText()), "reason survives a refresh");
+    await w.pressPage("Try again", "Captcha one");
+    await w.advance(5e3);
+    assert.ok(st(w, "1").claimed_at, "a later try can go through");
+  });
+
+  await test("board: Claim all claims every finished quest", async () => {
+    const w = makeWorld({ quests: [quest("1", { completed: true, enrolledAgo: 100, orbs: 100 }), quest("2", { completed: true, enrolledAgo: 100, orbs: 250 })], settings: ON });
+    await w.clientFetchesQuests();
+    w.pressSetting("board");
+    await w.pressPage("Claim all (2)");
+    await w.advance(10e3);
+    assert.ok(st(w, "1").claimed_at && st(w, "2").claimed_at);
+    assert.ok(w.notes.some(n => n.toast === "Claimed 350 Orbs"));
+  });
+
+  await test("board: Skip moves a quest to Needs you, Unskip brings it back", async () => {
+    const w = makeWorld({ quests: [quest("1", { enrolledAgo: 0, target: 600, name: "Skip me" })], settings: ON });
     await w.clientFetchesQuests();
     await w.advance(10e3);
-    w.pressSetting("panel");
+    w.pressSetting("board");
     await w.pressPage("Skip", "Skip me");
     const n = posts(w, /video-progress/).length;
     await w.advance(60e3);
     assert.strictEqual(posts(w, /video-progress/).length, n);
-    await w.pressPage("Claim", "Claim me");
-    await w.advance(1e3);
-    assert.ok(st(w, "2").claimed_at);
-    await w.pressPage("Unskip", "Skip me");
+    assert.ok(/NEEDS YOU[\s\S]*Skip me\s+—\s+skipped by you/.test(w.boardText()), w.boardText());
+    await w.pressPage("Unskip Skip me");
     await w.advanceUntil(() => st(w, "1").completed_at, 3600e3);
     assert.ok(st(w, "1").completed_at);
+  });
+
+  await test("now-playing panel: shows the running quest with progress, then goes away", async () => {
+    const w = makeWorld({ quests: [quest("1", { enrolledAgo: 0, target: 120, orbs: 700, name: "Playing now" }), quest("2", { enrolledAgo: 0, target: 60, expiresIn: 9 * 86400e3 })], settings: ON });
+    await w.clientFetchesQuests();
+    await w.advance(45e3);
+    const p = w.buttons.panels[0];
+    assert.ok(p && p.current, "panel shown while running");
+    assert.strictEqual(p.current.title, "Playing now");
+    assert.ok(/700 Orbs/.test(p.current.subtitle) && /\+1 queued/.test(p.current.subtitle), p.current.subtitle);
+    assert.ok(p.current.progress.value > 0 && p.current.progress.value < 1);
+    assert.ok(/^\d+:\d\d$/.test(p.current.progress.start) && /^-\d+:\d\d$/.test(p.current.progress.end), JSON.stringify(p.current.progress));
+    await w.advanceUntil(() => st(w, "1").completed_at && st(w, "2").completed_at, 3600e3);
+    await w.advance(5e3);
+    assert.strictEqual(p.current, null, "hidden once nothing runs");
+  });
+
+  await test("now-playing panel and header button can both be turned off", async () => {
+    const w = makeWorld({ quests: [quest("1", { enrolledAgo: 0, target: 120 })], settings: { ...ON, nowPlaying: false, headerButton: false } });
+    await w.clientFetchesQuests();
+    await w.advance(30e3);
+    assert.ok(w.buttons.panels.every(p => !p.current), "no panel");
+    assert.strictEqual(w.buttons.header.filter(b => !b.removed).length, 0, "no header button");
+    w.setting("headerButton", true);
+    assert.strictEqual(w.buttons.header.filter(b => !b.removed).length, 1, "button comes back when turned on");
   });
 
   await test("mobile: header button with running tint, mobile task and location", async () => {
@@ -507,7 +629,7 @@ const SUNBIRD_PERMISSIONS = ["gateway", "rewrite", "gateway-send", "discord", "d
     const n = w.requests.length;
     await w.advance(30 * 60e3);
     assert.strictEqual(w.requests.length, n);
-    assert.ok(w.buttons.serverList.every(b => b.removed));
+    assert.ok(w.buttons.header.every(b => b.removed), "header button removed");
   });
 
   await test("background check picks up quests without opening the page", async () => {

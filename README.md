@@ -10,7 +10,7 @@
 Auto-completes Discord quests in [Sunbird](https://sunbird.tools/), the client mod for
 Discord's native Phoenix client, on **desktop and phones**. It started as a port of
 [Equicord's Questify](https://equicord.org/plugins/Questify) and covers video, game and
-activity quests, with a Quests panel, a live progress button and a `/quests` command.
+activity quests, with a three-row Quests board (Orb totals, ETAs, claim, queue), a now-playing progress panel and a `/quests` command.
 
 Sunbird's bundled `questify` plugin only notifies you about quests and hides them. This one
 finishes them. The two can run side by side.
@@ -85,33 +85,70 @@ Discord lets an activity's own server report quest progress. For these quests th
 Equicord needs a native Electron module for step 4, because Discord's desktop page blocks
 `discordsays.com`. Sunbird's `fetch` is native, so it works directly, phones included.
 
-## Buttons and commands
+## The Quests board
 
-Discord's own quest tiles can't be given buttons: Phoenix has no hook for them. You get:
+Open it from the **Quests button in the chat header**, a notification, the plugin's settings,
+or `/quests board`. It's laid out in three rows, in this order:
 
-- **A Quests button** in the server list (desktop) or chat header (phones). Its label shows
-  live progress (`Quests · 43% +2`, `Quests · 1 to claim`), and the header icon turns green
-  while a quest runs.
-- **The Quests panel**, a native page opened from that button, a notification, the plugin's
-  settings, or `/quests panel`. Each quest shows its type, progress, time left, reward and
-  why it's skipped, with **Start / Retry / Stop / Skip / Unskip / Claim** buttons.
-- **`/quests`** `panel`, `status`, `run`, `stop`, `start <quest>`, `skip <quest>`,
-  `unskip <quest>`.
+```
+🔮 1,000 Orbs up for grabs
+🎁 1 to claim   ·   ⚡ 2 in the queue   ·   ✋ 1 needs you
+⏱️ Everything queued is done in about 3m
+[Refresh] [Stop all]
+
+🎁  READY TO CLAIM  ·  1           300 Orbs waiting for you
+   ✅ Finished one        🔮 300 Orbs                                [Claim]
+
+⚡  QUEUE  ·  2                     700 Orbs on the way
+   ▶️ Video A             🔮 500 Orbs · 🎬 Video · ⏰ ends in 23h 59m
+                          ▰▱▱▱▱▱▱▱▱▱▱▱  5% · 1m 59s left            [Stop] [Skip]
+   ⏳ Video B             🔮 200 Orbs · 🎬 Video · ends in 1d 23h
+                          Up next · ~1m 3s                          [Stop] [Skip]
+
+✋  NEEDS YOU  ·  1
+   • Stream it  —  stream quest: Go Live with someone watching
+```
+
+- **Ready to claim:** finished quests and what they pay, with **Claim** or **Claim all**.
+- **Queue:** what's running and what's next, with the reward, type, deadline, a progress bar
+  or place in line, and time left. **Start / Stop / Retry / Accept & start / Skip** per quest.
+- **Needs you:** quests the plugin can't do, each with the reason in plain words: stream
+  quests, types you've turned off, filtered rewards, ones you skipped (with **Unskip**).
+
+The header totals the Orbs you'd get from everything claimable and queued (the Nitro figure
+if your account is boosted), the time until everything queued is done, and the Orbs you've
+claimed with the plugin so far.
+
+**Claiming and captchas.** Pressing Claim closes the board until the claim settles, so
+nothing covers anything Discord shows. If Discord asks for a captcha, the plugin doesn't try
+to answer it: the board stays closed, you're told to claim that quest on Discord's own Quests
+page, and the reason stays on its card.
+
+Discord's own quest tiles and DM-list rows can't be given buttons: Phoenix only lets plugins
+hide those rows, not add to them. So the board lives behind the chat header button.
+
+**Now-playing panel (desktop).** While a quest runs, a panel above your account shows it
+with a real progress bar, its reward and what's queued, plus Board and Stop buttons. It's gone
+when nothing runs.
+
+**`/quests`** `board`, `status`, `run`, `stop`, `claim`, `start <quest>`, `skip <quest>`,
+`unskip <quest>`.
 
 ## Settings
 
 | Setting | Default | |
 |---|---|---|
 | I understand the risk | off | Master switch. Turning it off stops everything. |
-| Auto-complete | on | Off means manual: press Start in the panel. |
+| Auto-complete | on | Off means manual: press Start on the board. |
 | Auto-accept quests | off | Also accept quests you haven't. Waits out Discord's lockout. |
 | Quest types | Video | Video / Games / Activities. |
 | Rewards | all | Orbs, collectibles, in-game items, codes, Nitro trials. |
 | Video pace | Real-time | Catch up only speeds up quests you accepted a while ago. |
-| Claim rewards | off | A captcha means you claim it yourself, and you're told. |
+| Claim rewards automatically | off | A captcha means you claim it yourself, and you're told. |
 | Check for new quests every | 30 min | 0 = only when you open the Quests page. |
-| Quests button | server list (desktop) / header (phone) | Where the button goes. |
-| Notifications | on | Finishes and failures. Tapping one opens the panel. |
+| Quests button in the chat header | on | Green while a quest runs, gold when there's something to claim. |
+| Now-playing panel (desktop) | on | Progress bar above your account, only while a quest runs. |
+| Notifications | on | Finishes and failures. Tapping one opens the board. |
 
 ## Tests
 
@@ -120,9 +157,11 @@ node test/harness.js questify-completer.js
 ```
 
 The harness runs the plugin against a mock Sunbird runtime, a fake quest server, a fake
-activity backend and a fake clock: 23 scenarios covering the plugin header (parsed the way Sunbird reads it), pacing against a simulated
-"too fast" check, queue order, game heartbeats, the activity flow and its cleanup, the
-panel, the buttons, mobile, stop, unload, account switches and rate limits. CI runs it on
+activity backend and a fake clock: 30 scenarios covering the plugin header (parsed the way
+Sunbird reads it), pacing against a simulated "too fast" check, queue order, game
+heartbeats, the activity flow and its cleanup, the board's rows, Orb totals and ETAs,
+claiming (including captchas), the header button, the now-playing panel, mobile, stop,
+unload, account switches and rate limits. CI runs it on
 every push. The fake servers model Discord's rules as other completers document them, so a
 pass means the logic does what it's meant to, not that Discord will accept it.
 
