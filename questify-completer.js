@@ -1,7 +1,7 @@
 // @description Completes Discord quests on desktop and mobile (video, games, activities) with a Quests panel, live button and /quests command
-// @version 3.0.0
+// @version 3.0.1
 // @author port of Equicord's Questify by Etorix, adapted and extended for Sunbird
-// @permissions discord,http
+// @permissions discord http
 // @enabled false
 
 // ---------------------------------------------------------------------------
@@ -23,7 +23,7 @@
 
 "use strict";
 
-const VERSION = "3.0.0";
+const VERSION = "3.0.1";
 const TAG = "[questify-completer]";
 const log = phoenix.log;
 const ui = phoenix.ui;

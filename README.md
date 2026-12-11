@@ -120,7 +120,7 @@ node test/harness.js questify-completer.js
 ```
 
 The harness runs the plugin against a mock Sunbird runtime, a fake quest server, a fake
-activity backend and a fake clock: 22 scenarios covering pacing against a simulated
+activity backend and a fake clock: 23 scenarios covering the plugin header (parsed the way Sunbird reads it), pacing against a simulated
 "too fast" check, queue order, game heartbeats, the activity flow and its cleanup, the
 panel, the buttons, mobile, stop, unload, account switches and rate limits. CI runs it on
 every push. The fake servers model Discord's rules as other completers document them, so a

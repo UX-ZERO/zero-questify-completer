@@ -256,7 +256,39 @@ const posts = (w, re) => w.requests.filter(r => r.method === "POST" && re.test(r
 const st = (w, id) => w.server.get(id).user_status ?? {};
 const ON = { unlocked: true };
 
+// Sunbird's own header reader (crates/runtime/src/lib.rs `banner` and
+// permissions.rs): `// @key value` lines up to the first line of code, with
+// @permissions split on whitespace and @platform on commas.
+function sunbirdHeader(source) {
+  const out = {};
+  for (const raw of source.split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (!line.startsWith("//")) break;
+    const tag = line.slice(2).trim();
+    if (!tag.startsWith("@")) continue;
+    const body = tag.slice(1);
+    const i = body.indexOf(" ");
+    out[i < 0 ? body : body.slice(0, i)] = i < 0 ? "" : body.slice(i + 1).trim();
+  }
+  return out;
+}
+const SUNBIRD_PERMISSIONS = ["gateway", "rewrite", "gateway-send", "discord", "discord-read", "discord-write", "http", "messages", "hooks", "native"];
+
 (async () => {
+  await test("header parses the way Sunbird reads it", async () => {
+    const h = sunbirdHeader(PLUGIN);
+    const perms = (h.permissions ?? "").split(/\s+/).filter(Boolean);
+    for (const p of perms) assert.ok(SUNBIRD_PERMISSIONS.includes(p), `@permissions: ${p} is not one Sunbird knows`);
+    for (const needed of ["discord", "http"]) assert.ok(perms.includes(needed), `uses phoenix.${needed === "http" ? "fetch" : needed} but doesn't declare ${needed}`);
+    assert.ok(/^\d+\.\d+\.\d+$/.test(h.version ?? ""), `@version ${h.version}`);
+    assert.ok(PLUGIN.includes(`const VERSION = "${h.version}";`), "VERSION constant matches @version");
+    const pkg = JSON.parse(fs.readFileSync(require("path").join(__dirname, "..", "package.json"), "utf8"));
+    assert.strictEqual(pkg.version, h.version, "package.json version matches @version");
+    assert.ok(h.description && h.author, "description and author present");
+    assert.strictEqual(h.enabled, "false", "ships turned off");
+  });
+
   await test("locked by default: watches, sends nothing", async () => {
     const w = makeWorld({ quests: [quest("1", { enrolledAgo: 0 })] });
     await w.clientFetchesQuests();
