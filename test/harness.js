@@ -1,0 +1,532 @@
+// Mock Sunbird `phoenix` runtime + fake Discord quest server + fake activity
+// backend + fake clock. Usage: node test/harness.js questify-completer.js
+"use strict";
+const vm = require("vm");
+const fs = require("fs");
+const assert = require("assert");
+
+const PLUGIN = fs.readFileSync(process.argv[2], "utf8");
+const T0 = Date.parse("2026-12-11T12:00:00Z");
+const iso = ms => new Date(ms).toISOString();
+
+function makeWorld({ settings = {}, platform = "linux", quests, blockedUntil = null, inject = {}, grants = [], ageGated = [], acfCountsIt = true, dms = [{ id: "555", type: 1 }] }) {
+  let now = T0;
+  const timers = [];
+  const log = [];
+  const requests = [];
+  const fetches = [];
+  const notes = [];
+  const storage = new Map();
+  const buttons = { serverList: [], header: [] };
+  let page = null;
+  let responseHook = null, unload = null, accountSwitch = null, command = null, schema = null;
+  const overrides = { ...settings };
+  let currentUser = "1000";
+  const failOnce = { ...inject };
+  let grantSeq = 0;
+  const grantList = grants.map(g => ({ ...g }));
+
+  const server = new Map(quests.map(q => [q.id, q]));
+  const reply = (status, body) => ({ status, ok: status >= 200 && status < 300, text: () => JSON.stringify(body), json: () => body });
+  const taskOf = q => Object.keys(q.config.task_config_v2.tasks)[0];
+
+  function handle(method, path, body) {
+    requests.push({ at: now, method, path, body, user: currentUser });
+    if (method === "GET" && path === "/quests/@me") {
+      if (currentUser !== "1000") return reply(200, { quests: [], quest_enrollment_blocked_until: null });
+      return reply(200, { quests: [...server.values()].map(q => JSON.parse(JSON.stringify(q))), quest_enrollment_blocked_until: blockedUntil });
+    }
+    if (method === "GET" && path === "/users/@me/channels") return reply(200, dms);
+    if (method === "GET" && path === "/oauth2/tokens") return reply(200, grantList.map(g => ({ ...g })));
+    if (method === "DELETE" && path.startsWith("/oauth2/tokens/")) {
+      const id = path.split("/").pop();
+      const i = grantList.findIndex(g => g.id === id);
+      if (i < 0) return reply(404, {});
+      grantList.splice(i, 1);
+      return reply(204, null);
+    }
+    if (method === "POST" && path.startsWith("/oauth2/authorize?")) {
+      const app = /client_id=(\d+)/.exec(path)?.[1];
+      if (!app || body?.authorize !== true) return reply(400, {});
+      if (!grantList.some(g => g.application.id === app)) grantList.push({ id: `g${++grantSeq}`, application: { id: app } });
+      return reply(200, { location: `https://discord.com/oauth2/authorized?code=CODE${app}` });
+    }
+    const pt = /^\/applications\/(\d+)\/proxy-tickets$/.exec(path);
+    if (method === "POST" && pt) {
+      if (ageGated.includes(pt[1])) return reply(403, { code: 50165, message: "age verification required" });
+      return reply(200, { ticket: "abc=.def=" });
+    }
+    const m = path.match(/^\/quests\/(\w+)\/([\w-]+)$/);
+    if (!m) return reply(404, {});
+    const [, id, action] = m;
+    const q = server.get(id);
+    if (!q) return reply(404, {});
+    if (failOnce[action]) { const f = failOnce[action]; delete failOnce[action]; return reply(f.status, f.body); }
+    const s = (q.user_status ??= {});
+    const task = taskOf(q);
+    const t = q.config.task_config_v2.tasks[task];
+    s.progress ??= {};
+    switch (action) {
+      case "enroll":
+        s.enrolled_at = iso(now);
+        return reply(200, s);
+      case "video-progress": {
+        if (!s.enrolled_at) return reply(400, { message: "not enrolled" });
+        const allowed = (now - Date.parse(s.enrolled_at)) / 1000 + 15; // simulated anti-cheat
+        if (body.timestamp > allowed) { s.flagged = true; return reply(400, { message: "too fast" }); }
+        const v = Math.max(s.progress[task]?.value ?? 0, body.timestamp);
+        s.progress[task] = { value: v };
+        if (v >= t.target && !s.completed_at) s.completed_at = iso(now);
+        return reply(200, s);
+      }
+      case "heartbeat": {
+        if (!s.enrolled_at) return reply(400, { message: "not enrolled" });
+        if (task === "PLAY_ACTIVITY" && body.stream_key !== `call:${dms[0]?.id}:1`) return reply(400, { message: "bad stream key" });
+        if (task.startsWith("PLAY_ON_") && body.application_id !== t.applications?.[0]?.id) return reply(400, { message: "wrong application" });
+        if (task === "ACHIEVEMENT_IN_ACTIVITY") return reply(403, { message: "validated by the activity" });
+        if (s._last) {
+          const v = Math.min(t.target, (s.progress[task]?.value ?? 0) + Math.min((now - s._last) / 1000, 30));
+          s.progress[task] = { value: v };
+          if (v >= t.target && !s.completed_at) s.completed_at = iso(now);
+        }
+        s._last = now;
+        return reply(200, s);
+      }
+      case "claim-reward":
+        if (!s.completed_at) return reply(400, { message: "not complete" });
+        s.claimed_at = iso(now);
+        return reply(200, s);
+    }
+    return reply(404, {});
+  }
+
+  // The activity's own backend at <app>.discordsays.com.
+  function activity(url, init) {
+    fetches.push({ at: now, url, init });
+    const u = /^https:\/\/(\d+)\.discordsays\.com(\/[^?#]*)$/.exec(url);
+    if (!u) throw new Error(`plugin fetched an unexpected URL: ${url}`);
+    const [, app, path] = u;
+    const h = init.headers ?? {};
+    const body = JSON.parse(init.body ?? "{}");
+    if (path === "/.proxy/acf/authorize") {
+      if (body.code !== `CODE${app}` || !h["X-Discord-Quest-ID"]) return reply(401, { message: "bad code" });
+      if (!grantList.some(g => g.application.id === app)) return reply(401, { message: "app not authorized" });
+      return reply(200, { token: `aa.bb.${app}` });
+    }
+    if (path === "/.proxy/acf/quest/progress") {
+      if (h["X-Auth-Token"] !== `aa.bb.${app}`) return reply(401, { message: "bad token" });
+      if (h["X-Discord-Quest-ID"] !== body.quest_id) return reply(400, { message: "quest id mismatch" });
+      const q = server.get(body.quest_id);
+      const task = taskOf(q);
+      if (acfCountsIt && body.progress >= q.config.task_config_v2.tasks[task].target) {
+        q.user_status.progress ??= {};
+        q.user_status.progress[task] = { value: body.progress };
+        q.user_status.completed_at = iso(now);
+      }
+      return reply(200, { status: "ok" });
+    }
+    return reply(404, {});
+  }
+
+  const button = kind => opts => {
+    const b = { ...opts, removed: false };
+    buttons[kind].push(b);
+    const remover = () => { b.removed = true; };
+    remover.update = patch => Object.assign(b, patch, { updates: (b.updates ?? 0) + 1 });
+    return remover;
+  };
+
+  const phoenix = {
+    platform,
+    log: Object.fromEntries(["debug", "info", "warn", "error"].map(l => [l, (...a) => log.push([l, a.join(" ")])])),
+    settings: {
+      define(s) {
+        schema = s;
+        const o = {};
+        for (const k of Object.keys(s)) {
+          Object.defineProperty(o, k, { get: () => (k in overrides ? overrides[k] : s[k].default), set: v => { overrides[k] = v; }, enumerable: true });
+        }
+        return o;
+      },
+    },
+    storage: {
+      get: k => (storage.has(k) ? JSON.parse(storage.get(k)) : undefined),
+      set: (k, v) => storage.set(k, JSON.stringify(v)),
+      delete: k => storage.delete(k),
+      keys: () => [...storage.keys()],
+    },
+    ui: {
+      toast: t => notes.push({ at: now, toast: t }),
+      notify: o => { notes.push({ at: now, ...o }); return () => {}; },
+      addServerListButton: button("serverList"),
+      addHeaderButton: button("header"),
+      openPage: o => { page = { ...o, open: true }; const p = page; return { close: () => { p.open = false; } }; },
+      showSheet: async () => -1,
+    },
+    commands: { register: c => { command = c; return () => {}; }, list: () => [] },
+    sleep: ms => new Promise(resolve => timers.push({ at: now + ms, resolve })),
+    onUnload: f => { unload = f; },
+    onAccountSwitch: f => { accountSwitch = f; },
+    fetch: async (url, init) => activity(url, init),
+    discord: {
+      me: async () => ({ id: currentUser }),
+      get: async path => handle("GET", path),
+      delete: async path => handle("DELETE", path),
+      post: async (path, body) => handle("POST", path, body),
+      onResponse: (filter, h) => { responseHook = { filter, h }; return () => {}; },
+    },
+  };
+
+  const ctx = vm.createContext({ phoenix, console, Date: class extends Date { static now() { return now; } } });
+  vm.runInContext(PLUGIN, ctx, { filename: "questify-completer.js" });
+  const flush = async () => { for (let i = 0; i < 20; i++) await new Promise(r => setImmediate(r)); };
+
+  return {
+    phoenix, server, requests, fetches, log, notes, storage, overrides, buttons, grantList,
+    get now() { return now; },
+    get page() { return page; },
+    async advanceUntil(pred, maxMs) {
+      const end = now + maxMs;
+      await flush();
+      while (!pred() && now < end) {
+        timers.sort((a, b) => a.at - b.at);
+        const t = timers.shift();
+        if (!t) break;
+        now = Math.max(now, t.at);
+        t.resolve();
+        await flush();
+      }
+      await flush();
+    },
+    async advance(ms) { await this.advanceUntil(() => false, ms); },
+    async clientFetchesQuests() {
+      const r = handle("GET", "/quests/@me");
+      await responseHook.h({ method: "GET", path: "/quests/@me", status: r.status, body: r.text(), json: r.json });
+      await flush();
+    },
+    async cmd(sub, options = {}) {
+      let out = null;
+      await command.execute(sub, { subcommand: [sub], options, channelId: "1", currentUserId: currentUser, reply: t => { out = t; return "x"; } });
+      await flush();
+      return out;
+    },
+    /** Presses a button on the open Quests page: a global one, or one under the quest named `quest`. */
+    async pressPage(label, quest) {
+      assert.ok(page?.open, "panel is open");
+      const s = page.sections;
+      let i = 0;
+      if (quest) { i = s.findIndex(x => x.type === "text" && x.title?.includes(quest)); assert.ok(i >= 0, `quest ${quest} on page`); i++; }
+      const sec = s.slice(i).find(x => x.type === "buttons");
+      const b = sec?.buttons.find(x => x.label === label);
+      assert.ok(b, `button ${label}${quest ? ` for ${quest}` : ""}; have ${JSON.stringify(sec?.buttons.map(x => x.label))}`);
+      b.onPress();
+      await flush();
+    },
+    setting(k, v) { overrides[k] = v; schema[k].onChange?.(v); },
+    pressSetting(k) { schema[k].onPress(); },
+    async switchAccount(id) { currentUser = id; accountSwitch(id); await flush(); },
+    async unload() { unload(); await flush(); },
+  };
+}
+
+function quest(id, { task = "WATCH_VIDEO", target = 60, enrolledAgo = null, expiresIn = 86400e3, completed = false, claimed = false, reward = 4, name, app } = {}) {
+  const user_status = enrolledAgo == null ? null : { enrolled_at: iso(T0 - enrolledAgo * 1000), progress: {} };
+  if (completed) { user_status.completed_at = iso(T0 - 1000); user_status.progress[task] = { value: target }; }
+  if (claimed) user_status.claimed_at = iso(T0 - 500);
+  const taskConf = { type: task, target, ...(app ? { applications: [{ id: app }] } : {}) };
+  return {
+    id,
+    config: {
+      expires_at: iso(T0 + expiresIn),
+      application: { id: "legacy" + id, name: "App " + id },
+      messages: { quest_name: name ?? `Quest ${id}` },
+      rewards_config: { platforms: [0], rewards: [{ type: reward, messages: { name: `Reward ${id}` } }] },
+      task_config_v2: { tasks: { [task]: taskConf } },
+    },
+    user_status,
+  };
+}
+
+let failures = 0;
+async function test(name, fn) {
+  try { await fn(); console.log(`PASS  ${name}`); }
+  catch (e) { failures++; console.log(`FAIL  ${name}\n      ${e.stack.split("\n").slice(0, 4).join("\n      ")}`); }
+}
+const posts = (w, re) => w.requests.filter(r => r.method === "POST" && re.test(r.path));
+const st = (w, id) => w.server.get(id).user_status ?? {};
+const ON = { unlocked: true };
+
+(async () => {
+  await test("locked by default: watches, sends nothing", async () => {
+    const w = makeWorld({ quests: [quest("1", { enrolledAgo: 0 })] });
+    await w.clientFetchesQuests();
+    await w.advance(10 * 60e3);
+    assert.strictEqual(posts(w, /./).length, 0);
+  });
+
+  await test("full run: queue order, pacing, games, claim, filters", async () => {
+    const w = makeWorld({
+      quests: [
+        quest("1", { enrolledAgo: 0, target: 60, expiresIn: 2 * 86400e3, name: "Video late" }),
+        quest("2", { target: 30, expiresIn: 86400e3, name: "Video soon" }),
+        quest("3", { task: "PLAY_ON_DESKTOP", target: 120, enrolledAgo: 0, expiresIn: 3 * 86400e3, name: "Game", app: "90003" }),
+        quest("4", { task: "STREAM_ON_DESKTOP", target: 60, enrolledAgo: 0, name: "Stream" }),
+        quest("5", { completed: true, enrolledAgo: 300, name: "Done unclaimed" }),
+        quest("6", { enrolledAgo: 0, expiresIn: -1000, name: "Expired" }),
+        quest("7", { enrolledAgo: 0, reward: 2, name: "In-game reward" }),
+      ],
+      settings: { ...ON, autoEnroll: true, types: ["video", "play"], claim: true, rewards: ["4"] },
+      inject: { "video-progress": { status: 429, body: { retry_after: 3 } } },
+    });
+    await w.clientFetchesQuests();
+    await w.advance(20e3);
+    const mid = await w.cmd("status");
+    await w.advanceUntil(() => ["1", "2", "3"].every(id => st(w, id).claimed_at), 3 * 3600e3);
+    console.log("\n--- /quests status after 20s ---\n" + mid + "\n");
+
+    for (const id of ["1", "2", "3", "5"]) assert.ok(st(w, id).claimed_at, `quest ${id} claimed`);
+    assert.strictEqual(posts(w, /\/quests\/(4|6|7)\//).length, 0, "stream/expired/filtered untouched");
+    assert.ok(/needs a real Go Live/.test(mid), "stream quest explains itself");
+    assert.ok(!["1", "2", "3"].some(id => st(w, id).flagged), "never tripped the too-fast check");
+    const work = posts(w, /video-progress|heartbeat/).map(r => r.path.split("/")[2]);
+    assert.deepStrictEqual(work.filter((id, i) => id !== work[i - 1]), ["2", "1", "3"], "soonest expiry first, no interleaving");
+    assert.ok(w.log.some(([, m]) => /rate-limited/.test(m)), "429 retried");
+    assert.ok(posts(w, /\/quests\/3\/heartbeat/).every(r => r.body.application_id === "90003"), "task-level app id, not the legacy one");
+    assert.ok(posts(w, /\/quests\/3\/heartbeat/).some(r => r.body.terminal === true), "terminal heartbeat");
+  });
+
+  await test("catch-up pacing finishes old acceptances fast, still under the cap", async () => {
+    const w = makeWorld({ quests: [quest("1", { enrolledAgo: 3600, target: 900 })], settings: { ...ON, videoPace: "catchup" } });
+    await w.clientFetchesQuests();
+    await w.advanceUntil(() => st(w, "1").completed_at, 3600e3);
+    assert.ok(st(w, "1").completed_at && !st(w, "1").flagged);
+    assert.ok(w.now - T0 < 120e3, `took ${(w.now - T0) / 1000}s`);
+  });
+
+  await test("real-time pacing on a fresh 300s video takes about 300s", async () => {
+    const w = makeWorld({ quests: [quest("1", { enrolledAgo: 0, target: 300 })], settings: ON });
+    await w.clientFetchesQuests();
+    await w.advanceUntil(() => st(w, "1").completed_at, 3600e3);
+    const took = (w.now - T0) / 1000;
+    assert.ok(!st(w, "1").flagged && took >= 280 && took <= 420, `took ${took}s`);
+  });
+
+  await test("activity achievement: OAuth → discordsays → grant removed", async () => {
+    const w = makeWorld({
+      quests: [quest("1", { task: "ACHIEVEMENT_IN_ACTIVITY", target: 1, enrolledAgo: 0, app: "70001" })],
+      settings: { ...ON, types: ["activity"] },
+      grants: [{ id: "keep", application: { id: "123456" } }],
+    });
+    await w.clientFetchesQuests();
+    await w.advanceUntil(() => st(w, "1").completed_at, 600e3);
+    await w.advance(10e3);
+    assert.ok(st(w, "1").completed_at, "completed");
+    assert.deepStrictEqual(w.grantList.map(g => g.id), ["keep"], "only our temporary grant removed");
+    assert.ok(w.fetches.every(f => /^https:\/\/70001\.discordsays\.com\/\.proxy\/acf\//.test(f.url)));
+    const progress = w.fetches.find(f => /progress/.test(f.url));
+    assert.ok(/discord_proxy_ticket=/.test(progress.init.headers.Referer), "proxy ticket in referer");
+    assert.ok(w.notes.some(n => n.title === "Quest completed"));
+  });
+
+  await test("activity achievement: an authorization you already had is left alone", async () => {
+    const w = makeWorld({
+      quests: [quest("1", { task: "ACHIEVEMENT_IN_ACTIVITY", target: 1, enrolledAgo: 0, app: "70001" })],
+      settings: { ...ON, types: ["activity"] },
+      grants: [{ id: "yours", application: { id: "70001" } }],
+    });
+    await w.clientFetchesQuests();
+    await w.advanceUntil(() => st(w, "1").completed_at, 600e3);
+    await w.advance(10e3);
+    assert.ok(st(w, "1").completed_at);
+    assert.deepStrictEqual(w.grantList.map(g => g.id), ["yours"]);
+    assert.strictEqual(w.requests.filter(r => r.method === "DELETE").length, 0);
+  });
+
+  await test("activity achievement: age-gated activity fails clearly and cleans up", async () => {
+    const w = makeWorld({
+      quests: [quest("1", { task: "ACHIEVEMENT_IN_ACTIVITY", target: 1, enrolledAgo: 0, app: "70001" })],
+      settings: { ...ON, types: ["activity"] },
+      ageGated: ["70001"],
+    });
+    await w.clientFetchesQuests();
+    await w.advance(60e3);
+    assert.ok(!st(w, "1").completed_at);
+    assert.strictEqual(w.grantList.length, 0, "temporary grant removed after failure");
+    assert.strictEqual(w.fetches.length, 0, "never contacted the activity");
+    assert.ok(/age-gated/.test(await w.cmd("status")));
+  });
+
+  await test("activity achievement: refuses a non-numeric app id (no fetch)", async () => {
+    const w = makeWorld({ quests: [quest("1", { task: "ACHIEVEMENT_IN_ACTIVITY", target: 1, enrolledAgo: 0, app: "evil.example.com/x" })], settings: { ...ON, types: ["activity"] } });
+    await w.clientFetchesQuests();
+    await w.advance(30e3);
+    assert.strictEqual(w.fetches.length, 0);
+    assert.strictEqual(posts(w, /oauth2/).length, 0);
+  });
+
+  await test("activities are off by default: no OAuth, a clear reason", async () => {
+    const w = makeWorld({ quests: [quest("1", { task: "ACHIEVEMENT_IN_ACTIVITY", target: 1, enrolledAgo: 0, app: "70001" })], settings: ON });
+    await w.clientFetchesQuests();
+    await w.advance(60e3);
+    assert.strictEqual(w.requests.filter(r => /oauth2/.test(r.path)).length, 0);
+    assert.ok(/activity quests are off/.test(await w.cmd("status")));
+  });
+
+  await test("PLAY_ACTIVITY heartbeats anchor to a real DM", async () => {
+    const w = makeWorld({ quests: [quest("1", { task: "PLAY_ACTIVITY", target: 90, enrolledAgo: 0, app: "70002" })], settings: { ...ON, types: ["activity"] } });
+    await w.clientFetchesQuests();
+    await w.advanceUntil(() => st(w, "1").completed_at, 3600e3);
+    assert.ok(st(w, "1").completed_at);
+    assert.ok(posts(w, /heartbeat/).every(r => r.body.stream_key === "call:555:1"));
+  });
+
+  await test("Discord not counting a 'done' quest is reported, not looped", async () => {
+    const w = makeWorld({ quests: [quest("1", { task: "ACHIEVEMENT_IN_ACTIVITY", target: 1, enrolledAgo: 0, app: "70001" })], settings: { ...ON, types: ["activity"] }, acfCountsIt: false });
+    await w.clientFetchesQuests();
+    await w.advance(30e3);
+    await w.advance(90e3);
+    await w.clientFetchesQuests();
+    const n = w.fetches.length;
+    await w.clientFetchesQuests();
+    await w.advance(120e3);
+    assert.strictEqual(w.fetches.length, n, "not re-run");
+    assert.ok(/didn't count it/.test(await w.cmd("status")));
+  });
+
+  await test("panel: manual mode, Start button, live server-list label", async () => {
+    const w = makeWorld({ quests: [quest("1", { enrolledAgo: 0, target: 120, name: "Manual video" })], settings: { ...ON, autoComplete: false } });
+    await w.clientFetchesQuests();
+    await w.advance(30e3);
+    assert.strictEqual(posts(w, /./).length, 0, "manual mode waits");
+    w.pressSetting("panel");
+    assert.ok(w.page.sections.some(s => s.type === "text" && /waiting for Start/.test(s.text)));
+    await w.pressPage("Start", "Manual video");
+    await w.advance(40e3);
+    const sl = w.buttons.serverList[0];
+    assert.ok(/Quests · \d+%/.test(sl.label), `label while running: ${sl.label}`);
+    assert.ok(w.page.open, "panel refreshed and still open");
+    await w.pressPage("Stop", "Manual video");
+    const n = posts(w, /./).length;
+    await w.advance(60e3);
+    assert.strictEqual(posts(w, /./).length, n, "Stop from the panel works");
+    await w.pressPage("Start", "Manual video");
+    await w.advanceUntil(() => st(w, "1").completed_at, 3600e3);
+    await w.advance(5e3);
+    assert.ok(st(w, "1").completed_at);
+    assert.strictEqual(sl.label, "Quests · 1 to claim");
+  });
+
+  await test("panel: Skip and Claim buttons", async () => {
+    const w = makeWorld({ quests: [quest("1", { enrolledAgo: 0, target: 600, name: "Skip me" }), quest("2", { completed: true, enrolledAgo: 100, name: "Claim me" })], settings: ON });
+    await w.clientFetchesQuests();
+    await w.advance(10e3);
+    w.pressSetting("panel");
+    await w.pressPage("Skip", "Skip me");
+    const n = posts(w, /video-progress/).length;
+    await w.advance(60e3);
+    assert.strictEqual(posts(w, /video-progress/).length, n);
+    await w.pressPage("Claim", "Claim me");
+    await w.advance(1e3);
+    assert.ok(st(w, "2").claimed_at);
+    await w.pressPage("Unskip", "Skip me");
+    await w.advanceUntil(() => st(w, "1").completed_at, 3600e3);
+    assert.ok(st(w, "1").completed_at);
+  });
+
+  await test("mobile: header button with running tint, mobile task and location", async () => {
+    const q = quest("1", { target: 30 });
+    q.config.task_config_v2.tasks.WATCH_VIDEO_ON_MOBILE = { type: "WATCH_VIDEO_ON_MOBILE", target: 30 };
+    const w = makeWorld({ platform: "android", quests: [q], settings: { ...ON, autoEnroll: true } });
+    assert.strictEqual(w.buttons.serverList.length, 0);
+    assert.strictEqual(w.buttons.header.length, 1);
+    await w.clientFetchesQuests();
+    await w.advance(5e3);
+    assert.strictEqual(posts(w, /enroll/)[0].body.location, 12);
+    assert.strictEqual(w.buttons.header[0].tint, 0xff23a55a);
+  });
+
+  await test("/quests stop halts within a few seconds", async () => {
+    const w = makeWorld({ quests: [quest("1", { enrolledAgo: 0, target: 600 })], settings: ON });
+    await w.clientFetchesQuests();
+    await w.advance(60e3);
+    await w.cmd("stop");
+    const n = posts(w, /./).length;
+    await w.advance(5 * 60e3);
+    assert.strictEqual(posts(w, /./).length, n);
+  });
+
+  await test("account switch: nothing more goes out for the old account", async () => {
+    const w = makeWorld({ quests: [quest("1", { enrolledAgo: 0, target: 600 })], settings: ON });
+    await w.clientFetchesQuests();
+    await w.advance(30e3);
+    await w.switchAccount("2000");
+    const before = w.requests.length;
+    await w.advance(120e3);
+    const after = w.requests.slice(before);
+    assert.strictEqual(after.filter(r => r.method === "POST").length, 0, JSON.stringify(after.map(r => r.path)));
+    assert.ok(after.some(r => r.method === "GET"), "rescanned as the new account");
+  });
+
+  await test("unload stops everything and removes buttons", async () => {
+    const w = makeWorld({ quests: [quest("1", { enrolledAgo: 0, target: 600 })], settings: { ...ON, scanEvery: 1 } });
+    await w.clientFetchesQuests();
+    await w.advance(30e3);
+    await w.unload();
+    const n = w.requests.length;
+    await w.advance(30 * 60e3);
+    assert.strictEqual(w.requests.length, n);
+    assert.ok(w.buttons.serverList.every(b => b.removed));
+  });
+
+  await test("background check picks up quests without opening the page", async () => {
+    const w = makeWorld({ quests: [quest("1", { enrolledAgo: 0, target: 30 })], settings: { ...ON, scanEvery: 5 } });
+    await w.advanceUntil(() => st(w, "1").completed_at, 3600e3);
+    assert.ok(st(w, "1").completed_at);
+  });
+
+  await test("accept lockout from Discord is respected and remembered", async () => {
+    const w = makeWorld({ quests: [quest("1", { target: 30 })], settings: { ...ON, autoEnroll: true }, blockedUntil: iso(T0 + 45 * 60e3) });
+    await w.clientFetchesQuests();
+    await w.advance(60e3);
+    assert.strictEqual(posts(w, /enroll/).length, 0);
+    assert.ok(/locked for/.test(await w.cmd("status")));
+    assert.ok([...w.storage.keys()].some(k => k.startsWith("blockedUntil")));
+  });
+
+  await test("/quests skip, unskip and start by name", async () => {
+    const w = makeWorld({ quests: [quest("1", { enrolledAgo: 0, target: 600, name: "Fortnite Video" })], settings: ON });
+    await w.clientFetchesQuests();
+    await w.advance(20e3);
+    assert.ok(/Skipping/.test(await w.cmd("skip", { quest: "fortnite" })));
+    const n = posts(w, /./).length;
+    await w.clientFetchesQuests();
+    await w.advance(120e3);
+    assert.strictEqual(posts(w, /./).length, n);
+    assert.ok(/can run again/.test(await w.cmd("unskip", { quest: "1" })));
+    await w.advanceUntil(() => st(w, "1").completed_at, 3600e3);
+    assert.ok(st(w, "1").completed_at);
+  });
+
+  await test("a hard failure is reported, not hammered", async () => {
+    const w = makeWorld({ quests: [quest("1", { enrolledAgo: 0, target: 60 })], settings: ON, inject: { "video-progress": { status: 403, body: { message: "nope" } } } });
+    await w.clientFetchesQuests();
+    await w.advance(10e3);
+    await w.clientFetchesQuests();
+    await w.advance(10e3);
+    assert.strictEqual(posts(w, /./).length, 1);
+    assert.ok(w.notes.some(x => x.title === "Quest failed"));
+  });
+
+  await test("turning a type on picks up quests already seen", async () => {
+    const w = makeWorld({ quests: [quest("1", { task: "PLAY_ON_DESKTOP", target: 60, enrolledAgo: 0, app: "90001" })], settings: ON });
+    await w.clientFetchesQuests();
+    await w.advance(10e3);
+    assert.strictEqual(posts(w, /./).length, 0);
+    w.setting("types", ["video", "play"]);
+    await w.advanceUntil(() => st(w, "1").completed_at, 3600e3);
+    assert.ok(st(w, "1").completed_at);
+  });
+
+  console.log(failures ? `\n${failures} FAILED` : "\nall passed");
+  process.exit(failures ? 1 : 0);
+})();
