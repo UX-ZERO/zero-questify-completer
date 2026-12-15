@@ -60,7 +60,7 @@ so remove the old plugin and install again.
 | Quest | How | Default |
 |---|---|---|
 | Watch video (desktop / mobile) | `video-progress`, never ahead of the real time since you accepted | on |
-| Play a game (desktop, Xbox, PlayStation) | heartbeats as the quest's game. Discord may reject these from a modded client | off |
+| Play a game (desktop, Xbox, PlayStation) | heartbeats as the quest's game. **Usually only counts on Discord for Windows** (see Known limits); elsewhere the plugin stops after 3 minutes and says why | off |
 | Play an activity | heartbeats anchored to one of your real DMs | off |
 | Activity achievement | reports progress to the activity's own server (below) | off |
 | Stream | **not automated.** Discord checks for a real Go Live with a viewer, so no plugin can fake it | — |
@@ -84,6 +84,31 @@ Discord lets an activity's own server report quest progress. For these quests th
 
 Equicord needs a native Electron module for step 4, because Discord's desktop page blocks
 `discordsays.com`. Sunbird's `fetch` is native, so it works directly, phones included.
+
+## Known limits
+
+**Game quests mostly only count on Windows.** Discord appears to credit desktop-game
+heartbeats only from Discord for Windows with the game running. Tools that make them work
+elsewhere do one of two things, and this plugin does neither:
+
+- **Launch a fake `.exe` named after the game** (what Equibop's QuestRunner does), so
+  Discord's own game detection sees it. Sunbird plugins can't write or launch programs,
+  and dropping disguised executables on people's machines isn't something this plugin
+  will do.
+- **Pretend to be Discord on Windows** with your account token (what the "web session"
+  option in some other plugins does). Sunbird deliberately never gives plugins your token,
+  so this would mean asking you to paste it, which is how accounts get stolen. A phone or
+  Linux machine claiming to be Windows is also easier for Discord to spot, not harder.
+
+Instead, if Discord answers game heartbeats but doesn't count them, the plugin stops
+after 3 minutes, closes the session, and moves the quest to **Needs you** with the reason.
+
+**A 401 stops everything.** If Discord ever answers a quest request with 401
+(unauthorized), the plugin stops all automation and sends nothing more until you press
+Refresh or Start. Other quest plugins have logged people out by carrying on after one.
+
+**"os error 12150" on Windows** came from v3.1.0 and earlier sending an empty header,
+which Windows' HTTP stack rejects. Fixed in 3.1.1.
 
 ## The Quests board
 
@@ -157,10 +182,10 @@ node test/harness.js questify-completer.js
 ```
 
 The harness runs the plugin against a mock Sunbird runtime, a fake quest server, a fake
-activity backend and a fake clock: 30 scenarios covering the plugin header (parsed the way
+activity backend and a fake clock: 34 scenarios covering the plugin header (parsed the way
 Sunbird reads it), pacing against a simulated "too fast" check, queue order, game
 heartbeats, the activity flow and its cleanup, the board's rows, Orb totals and ETAs,
-claiming (including captchas), the header button, the now-playing panel, mobile, stop,
+claiming (including captchas), Windows' empty-header quirk, heartbeats Discord ignores, halting on a 401, the header button, the now-playing panel, mobile, stop,
 unload, account switches and rate limits. CI runs it on
 every push. The fake servers model Discord's rules as other completers document them, so a
 pass means the logic does what it's meant to, not that Discord will accept it.

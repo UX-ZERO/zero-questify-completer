@@ -9,7 +9,7 @@ const PLUGIN = fs.readFileSync(process.argv[2], "utf8");
 const T0 = Date.parse("2026-12-11T12:00:00Z");
 const iso = ms => new Date(ms).toISOString();
 
-function makeWorld({ settings = {}, platform = "linux", quests, blockedUntil = null, inject = {}, grants = [], ageGated = [], acfCountsIt = true, dms = [{ id: "555", type: 1 }], premium = 0 }) {
+function makeWorld({ settings = {}, platform = "linux", quests, blockedUntil = null, inject = {}, grants = [], ageGated = [], acfCountsIt = true, dms = [{ id: "555", type: 1 }], premium = 0, ignoreHeartbeats = false }) {
   let now = T0;
   const timers = [];
   const log = [];
@@ -84,7 +84,7 @@ function makeWorld({ settings = {}, platform = "linux", quests, blockedUntil = n
         if (task === "PLAY_ACTIVITY" && body.stream_key !== `call:${dms[0]?.id}:1`) return reply(400, { message: "bad stream key" });
         if (task.startsWith("PLAY_ON_") && body.application_id !== t.applications?.[0]?.id) return reply(400, { message: "wrong application" });
         if (task === "ACHIEVEMENT_IN_ACTIVITY") return reply(403, { message: "validated by the activity" });
-        if (s._last) {
+        if (s._last && !ignoreHeartbeats) {
           const v = Math.min(t.target, (s.progress[task]?.value ?? 0) + Math.min((now - s._last) / 1000, 30));
           s.progress[task] = { value: v };
           if (v >= t.target && !s.completed_at) s.completed_at = iso(now);
@@ -102,6 +102,11 @@ function makeWorld({ settings = {}, platform = "linux", quests, blockedUntil = n
 
   // The activity's own backend at <app>.discordsays.com.
   function activity(url, init) {
+    // Sunbird's Windows transport adds headers with WinHTTP's ADD|REPLACE flags,
+    // where an empty value means "remove", which fails for a header that isn't there.
+    if (platform === "windows" && Object.values(init.headers ?? {}).some(v => v === "")) {
+      throw new Error("WinHttpAddRequestHeaders: The requested header could not be located (os error 12150)");
+    }
     fetches.push({ at: now, url, init });
     const u = /^https:\/\/(\d+)\.discordsays\.com(\/[^?#]*)$/.exec(url);
     if (!u) throw new Error(`plugin fetched an unexpected URL: ${url}`);
@@ -585,6 +590,62 @@ const SUNBIRD_PERMISSIONS = ["gateway", "rewrite", "gateway-send", "discord", "d
     assert.strictEqual(w.buttons.header.filter(b => !b.removed).length, 0, "no header button");
     w.setting("headerButton", true);
     assert.strictEqual(w.buttons.header.filter(b => !b.removed).length, 1, "button comes back when turned on");
+  });
+
+  await test("Windows: activity achievements send no empty headers (os error 12150)", async () => {
+    const w = makeWorld({ platform: "windows", quests: [quest("1", { task: "ACHIEVEMENT_IN_ACTIVITY", target: 1, enrolledAgo: 0, app: "70001" })], settings: { ...ON, types: ["activity"] } });
+    await w.clientFetchesQuests();
+    await w.advanceUntil(() => st(w, "1").completed_at, 600e3);
+    assert.ok(st(w, "1").completed_at, "completed on Windows: " + (await w.cmd("status")));
+    assert.ok(w.fetches.every(f => Object.values(f.init.headers).every(v => v !== "")), "no empty header values");
+    assert.ok(!("X-Auth-Token" in w.fetches[0].init.headers), "no auth token header before there's a token");
+    assert.ok(w.fetches[1].init.headers["X-Auth-Token"], "token sent once we have one");
+  });
+
+  await test("uncounted game heartbeats stop after ~3 minutes with a clear reason", async () => {
+    const w = makeWorld({ quests: [quest("1", { task: "PLAY_ON_DESKTOP", target: 900, enrolledAgo: 0, app: "90001", name: "Uncounted game" })], settings: { ...ON, types: ["play"] }, ignoreHeartbeats: true });
+    await w.clientFetchesQuests();
+    await w.advance(60 * 60e3);
+    const hb = posts(w, /heartbeat/);
+    assert.ok(hb.length >= 8 && hb.length <= 14, `stopped after ~3 min, sent ${hb.length}`);
+    assert.strictEqual(hb[hb.length - 1].body.terminal, true, "session closed with a terminal heartbeat");
+    const n = hb.length;
+    await w.clientFetchesQuests();
+    await w.advance(2 * 3600e3);
+    assert.strictEqual(posts(w, /heartbeat/).length, n, "not retried on later refreshes");
+    const s = await w.cmd("status");
+    assert.ok(/Needs you/.test(s) && /only count on Discord for Windows/.test(s), s);
+    assert.ok(w.notes.some(x => x.title === "Quest failed"));
+  });
+
+  await test("uncounted heartbeats on Windows get the Windows wording", async () => {
+    const w = makeWorld({ platform: "windows", quests: [quest("1", { task: "PLAY_ON_DESKTOP", target: 900, enrolledAgo: 0, app: "90001" })], settings: { ...ON, types: ["play"] }, ignoreHeartbeats: true });
+    await w.clientFetchesQuests();
+    await w.advance(30 * 60e3);
+    const s = await w.cmd("status");
+    assert.ok(/game actually running/.test(s) && !/only count on Discord for Windows/.test(s), s);
+  });
+
+  await test("a 401 halts all automation until you press Refresh", async () => {
+    const w = makeWorld({
+      quests: [
+        quest("1", { task: "PLAY_ON_DESKTOP", target: 120, enrolledAgo: 0, app: "90001", name: "Game", expiresIn: 3600e3 }),
+        quest("2", { enrolledAgo: 0, target: 60, name: "Video after", expiresIn: 2 * 86400e3 }),
+      ],
+      settings: { ...ON, types: ["video", "play"], scanEvery: 5 },
+      inject: { heartbeat: { status: 401, body: { message: "401: Unauthorized" } } },
+    });
+    await w.clientFetchesQuests();
+    await w.advance(5e3);
+    const n = w.requests.length;
+    await w.advance(60 * 60e3);
+    assert.strictEqual(w.requests.length, n, `nothing at all sent after the 401 (got ${w.requests.slice(n).map(r => r.method + " " + r.path).join(", ")})`);
+    assert.ok(w.notes.some(x => x.title === "Quest automation stopped"));
+    w.pressSetting("board");
+    assert.ok(/⛔ Stopped after Discord answered 401/.test(w.boardText()), w.boardText());
+    await w.pressPage("Refresh");
+    await w.advanceUntil(() => st(w, "2").completed_at, 3600e3);
+    assert.ok(st(w, "2").completed_at, "Refresh resumes the queue");
   });
 
   await test("mobile: header button with running tint, mobile task and location", async () => {

@@ -1,5 +1,5 @@
 // @description Completes Discord quests on desktop and mobile (video, games, activities) with a Quests board, Orb totals and ETAs
-// @version 3.1.0
+// @version 3.1.1
 // @author port of Equicord's Questify by Etorix, adapted and extended for Sunbird
 // @permissions discord http
 // @enabled false
@@ -23,7 +23,7 @@
 
 "use strict";
 
-const VERSION = "3.1.0";
+const VERSION = "3.1.1";
 const TAG = "[questify-completer]";
 const log = phoenix.log;
 const ui = phoenix.ui;
@@ -47,7 +47,7 @@ const S = phoenix.settings.define({
     title: "I understand the risk",
     description: "While this is off the plugin only watches.",
     default: false,
-    onChange(on) { if (on) scan("settings"); else stopAll("locked"); },
+    onChange(on) { if (on) { resume(); scan("settings"); } else stopAll("locked"); },
   },
   autoComplete: {
     type: "switch",
@@ -67,7 +67,7 @@ const S = phoenix.settings.define({
     type: "multiselect",
     title: "Quest types",
     description:
-      "Video is the reliable one. Games send heartbeats Discord may reject from a modded client. " +
+      "Video is the reliable one. Games usually only count on Discord for Windows; elsewhere Discord ignores the heartbeats, and the plugin stops after 3 minutes and tells you. " +
       "Activity achievements briefly authorize the activity's app on your account and remove that again afterwards. " +
       "Stream quests need a real Go Live with a viewer, so they are left to you.",
     options: [
@@ -166,6 +166,22 @@ const entries = new Map(); // quest id -> what we know and are doing
 const latest = new Map();  // quest id -> newest quest object from Discord
 let queue = [];
 let busy = false;          // one quest at a time
+let halted = null;         // why automation stopped itself (a 401), until you press Start/Refresh
+
+/**
+ * A 401 means Discord rejected the session for that request. Other quest
+ * plugins have logged people out by carrying on after one, so stop everything,
+ * say why, and wait for a deliberate Start, Refresh or re-unlock.
+ */
+function haltForAuth(path) {
+  if (halted) return;
+  halted = "Stopped after Discord answered 401 (unauthorized). Press Refresh or Start to try again.";
+  log.error(TAG, `401 on ${path}; halting all quest automation`);
+  stopAll("401");
+  say("Quest automation stopped", "Discord answered 401 (unauthorized). Nothing more is sent until you press Refresh or Start.");
+}
+
+function resume() { if (halted) { halted = null; log.info(TAG, "resumed after a 401 halt"); } }
 
 // --- Helpers --------------------------------------------------------------
 
@@ -297,6 +313,10 @@ async function api(method, path, body, e, { attempts = 5, onRateLimit } = {}) {
     let json = null;
     try { json = res.json(); } catch { /* empty body */ }
     if (res.ok) return json ?? {};
+    if (res.status === 401) {
+      haltForAuth(path);
+      throw new Permanent("Discord answered 401 (unauthorized), so all quest automation stopped");
+    }
     if (res.status === 429) {
       const wait = Math.max(1, Number(json?.retry_after) || 5);
       onRateLimit?.(wait);
@@ -427,17 +447,44 @@ async function runVideo(q, e) {
   e.done = e.target;
 }
 
+// How long heartbeats may go uncounted before we stop. Discord credits the
+// time between heartbeats, so a working quest moves within one or two beats.
+const STALL_MS = 3 * 60 * 1000;
+
+/** Why Discord might not be counting heartbeats, in words that fit the device. */
+function stallReason(e) {
+  if (e.kind === "play") {
+    return phoenix.platform === "windows"
+      ? "Discord isn't counting this game's heartbeats. It may want the game actually running."
+      : "Discord isn't counting game heartbeats from this device. Game quests generally only count on Discord for Windows, with the game running.";
+  }
+  return "Discord isn't counting this activity's heartbeats.";
+}
+
 // Games and PLAY_ACTIVITY: Discord adds up the time between heartbeats, so keep
-// a steady ~20s rhythm, then send a terminal heartbeat.
+// a steady ~20s rhythm, then send a terminal heartbeat. If Discord answers but
+// never counts them (which it does off Windows for game quests), stop rather
+// than beat forever.
 async function runHeartbeat(q, e, extra) {
   let us = status(q);
+  const started = Date.now();
+  const deadline = started + Math.max(15 * 60, e.target * 3) * 1000 + STALL_MS;
+  let best = e.done;
+  let movedAt = started;
   while (!us?.completed_at) {
     const r = await post(`/quests/${q.id}/heartbeat`, { ...extra, terminal: false }, e);
     us = r?.user_status ?? r ?? us;
-    e.done = Math.max(e.done, progressOf(us, e.task));
+    const now = progressOf(us, e.task);
+    if (now > best) { best = now; movedAt = Date.now(); }
+    e.done = Math.max(e.done, now);
     e.eta = Math.max(0, e.target - e.done);
     refreshButtons();
     if (us?.completed_at || e.done >= e.target) break;
+    if (Date.now() - movedAt > STALL_MS || Date.now() > deadline) {
+      // Close the session cleanly, then give up for good: retrying won't change Discord's mind.
+      try { await post(`/quests/${q.id}/heartbeat`, { ...extra, terminal: true }, e, { attempts: 1 }); } catch { /* best effort */ }
+      throw new Permanent(stallReason(e));
+    }
     await nap(rand(18000, 24000), e);
   }
   await post(`/quests/${q.id}/heartbeat`, { ...extra, terminal: true }, e);
@@ -459,7 +506,10 @@ const SNOWFLAKE = /^[1-9]\d{4,19}$/;
 async function discordSays(appId, path, body, headers) {
   if (!SNOWFLAKE.test(appId) || !/^\/\.proxy\/acf\/[a-z/]+$/.test(path)) throw new Permanent("refusing an unexpected activity URL");
   const url = `https://${appId}.discordsays.com${path}`;
-  const res = await phoenix.fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
+  // Drop empty values: Sunbird's Windows transport (WinHTTP) treats them as
+  // removals and fails with os error 12150.
+  const sent = Object.fromEntries(Object.entries({ "Content-Type": "application/json", ...headers }).filter(([, v]) => v != null && String(v) !== ""));
+  const res = await phoenix.fetch(url, { method: "POST", headers: sent, body: JSON.stringify(body) });
   let json = null;
   try { json = res.json(); } catch { /* not json */ }
   if (res.status >= 300) throw new HttpError(res.status, json, "the activity");
@@ -505,10 +555,13 @@ async function runAchievement(q, e) {
     const referer = ticket
       ? `https://${appId}.discordsays.com/?instance_id=example-cl-instance&platform=${MOBILE ? "mobile" : "desktop"}&discord_proxy_ticket=${encodeURIComponent(ticket)}`
       : null;
-    const headers = token => ({ "X-Auth-Token": token, "X-Discord-Quest-ID": q.id, ...(referer ? { Referer: referer } : {}) });
+    // No X-Auth-Token until there is one: an empty header value is a
+    // "remove this header" request to WinHTTP, which fails on Windows with
+    // os error 12150 (ERROR_WINHTTP_HEADER_NOT_FOUND).
+    const headers = token => ({ ...(token ? { "X-Auth-Token": token } : {}), "X-Discord-Quest-ID": q.id, ...(referer ? { Referer: referer } : {}) });
 
     if (!live(e)) throw new Stopped();
-    const session = await discordSays(appId, "/.proxy/acf/authorize", { code: decodeURIComponent(code) }, headers(""));
+    const session = await discordSays(appId, "/.proxy/acf/authorize", { code: decodeURIComponent(code) }, headers(null));
     if (typeof session?.token !== "string") throw new Error("the activity didn't accept the authorization");
     e.done = Math.max(e.done, e.target * 0.6);
     refreshButtons();
@@ -594,7 +647,7 @@ async function run(e) {
 // --- Queue ------------------------------------------------------------------
 
 function pump() {
-  if (!S.unlocked || busy) return;
+  if (!S.unlocked || busy || halted) return;
   queue = queue.filter(id => entries.get(id)?.state === "queued");
   queue.sort((a, b) => expiry(latest.get(a)) - expiry(latest.get(b)));
   const id = queue.shift();
@@ -687,9 +740,10 @@ function ingest(quests, { manual = false } = {}) {
 function reingest() { if (latest.size) ingest([...latest.values()]); }
 
 async function scan(source, manual = false) {
-  if (!S.unlocked) return false;
+  if (!S.unlocked || halted) return false;
   try {
     const res = await phoenix.discord.get("/quests/@me");
+    if (res.status === 401) { haltForAuth("/quests/@me"); return false; }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = res.json();
     readBlock(data);
@@ -725,6 +779,7 @@ function stopAll(why) {
 /** A Start press: run this quest now even with auto-complete off. */
 function start(id) {
   if (!S.unlocked) { ui.toast("Turn on “I understand the risk” first"); return; }
+  resume();
   const q = latest.get(id);
   if (!q) return;
   if (ignored().includes(id)) setIgnored(ignored().filter(x => x !== id));
@@ -885,6 +940,7 @@ function boardSections() {
   if (!S.unlocked) lines.push("🔒 Locked: turn on “I understand the risk” in the plugin's settings");
   else if (!S.autoComplete) lines.push("✋ Manual mode: press Start on a quest");
   else if (eta) lines.push(`⏱️ Everything queued is done in about ${fmt(eta)}`);
+  if (halted) lines.push(`\u26D4 ${halted}`);
   if (Date.now() < blockedUntil) lines.push(`⏳ Discord locked accepting quests for ${fmt((blockedUntil - Date.now()) / 1000)}`);
   if (st.orbs) lines.push(`🏆 ${num(st.orbs)} Orbs claimed with this plugin so far`);
   const grabs = claimOrbs + todoOrbs;
@@ -893,7 +949,7 @@ function boardSections() {
     type: "buttons",
     buttons: [
       ...(toClaim.length > 1 ? [{ label: `Claim all (${toClaim.length})`, onPress: () => claimFromBoard(readyToClaim()) }] : []),
-      { label: "Refresh", onPress: act(() => scan("board")) },
+      { label: "Refresh", onPress: act(() => { resume(); return scan("board"); }) },
       ...(todo.some(isActive) ? [{ label: "Stop all", danger: true, onPress: act(() => stopAll("board")) }] : []),
     ],
   });
@@ -965,6 +1021,7 @@ function statusText() {
   const grabs = [...toClaim, ...todo].reduce((s, e) => s + orbsOf(latest.get(e.id)), 0);
   const lines = [`**Quests**${grabs ? ` — 🔮 ${num(grabs)} Orbs up for grabs` : ""}${eta ? `, done in ~${fmt(eta)}` : ""}`];
   if (!S.unlocked) lines.push("-# Locked: turn on “I understand the risk” in the plugin's settings");
+  if (halted) lines.push(`-# \u26D4 ${halted}`);
   if (toClaim.length) {
     lines.push(`\n🎁 **Ready to claim** (${toClaim.length})`);
     for (const e of toClaim) lines.push(`• ${e.name}  ${rewardLine(latest.get(e.id))}`);
@@ -1019,6 +1076,7 @@ phoenix.commands.register({
       case "board": case "panel": openBoard(); return;
       case "run": {
         if (!S.unlocked) return void ctx.reply("Locked. Turn on “I understand the risk” in the plugin's settings first.");
+        resume();
         const ok = await scan("command", true);
         return void ctx.reply(ok ? statusText() : "Couldn't reach Discord's quest list. Open the Quests page once, then try again.");
       }
