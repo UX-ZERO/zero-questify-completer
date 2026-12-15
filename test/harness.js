@@ -9,7 +9,7 @@ const PLUGIN = fs.readFileSync(process.argv[2], "utf8");
 const T0 = Date.parse("2026-12-11T12:00:00Z");
 const iso = ms => new Date(ms).toISOString();
 
-function makeWorld({ settings = {}, platform = "linux", quests, blockedUntil = null, inject = {}, grants = [], ageGated = [], acfCountsIt = true, dms = [{ id: "555", type: 1 }], premium = 0, ignoreHeartbeats = false }) {
+function makeWorld({ settings = {}, platform = "linux", quests, blockedUntil = null, inject = {}, grants = [], ageGated = [], acfCountsIt = true, dms = [{ id: "555", type: 1 }], premium = 0, ignoreHeartbeats = false, others = {} }) {
   let now = T0;
   const timers = [];
   const log = [];
@@ -26,15 +26,17 @@ function makeWorld({ settings = {}, platform = "linux", quests, blockedUntil = n
   let grantSeq = 0;
   const grantList = grants.map(g => ({ ...g }));
 
-  const server = new Map(quests.map(q => [q.id, q]));
+  // Each signed-in account has its own quest state; 1000 is in front at start.
+  const servers = new Map([["1000", quests], ...Object.entries(others)].map(([u, qs]) => [u, new Map(qs.map(q => [q.id, q]))]));
+  const server = servers.get("1000");
   const reply = (status, body) => ({ status, ok: status >= 200 && status < 300, text: () => JSON.stringify(body), json: () => body });
   const taskOf = q => Object.keys(q.config.task_config_v2.tasks)[0];
 
-  function handle(method, path, body) {
-    requests.push({ at: now, method, path, body, user: currentUser });
+  function handle(method, path, body, user = currentUser) {
+    requests.push({ at: now, method, path, body, user });
+    const mine = servers.get(user) ?? new Map();
     if (method === "GET" && path === "/quests/@me") {
-      if (currentUser !== "1000") return reply(200, { quests: [], quest_enrollment_blocked_until: null });
-      return reply(200, { quests: [...server.values()].map(q => JSON.parse(JSON.stringify(q))), quest_enrollment_blocked_until: blockedUntil });
+      return reply(200, { quests: [...mine.values()].map(q => JSON.parse(JSON.stringify(q))), quest_enrollment_blocked_until: user === "1000" ? blockedUntil : null });
     }
     if (method === "GET" && path === "/users/@me/channels") return reply(200, dms);
     if (method === "GET" && path === "/oauth2/tokens") return reply(200, grantList.map(g => ({ ...g })));
@@ -59,10 +61,11 @@ function makeWorld({ settings = {}, platform = "linux", quests, blockedUntil = n
     const m = path.match(/^\/quests\/(\w+)\/([\w-]+)$/);
     if (!m) return reply(404, {});
     const [, id, action] = m;
-    const q = server.get(id);
+    const q = mine.get(id);
     if (!q) return reply(404, {});
     if (failOnce[action]) { const f = failOnce[action]; delete failOnce[action]; return reply(f.status, f.body); }
     const s = (q.user_status ??= {});
+    s.user_id ??= user;
     const task = taskOf(q);
     const t = q.config.task_config_v2.tasks[task];
     s.progress ??= {};
@@ -211,8 +214,9 @@ function makeWorld({ settings = {}, platform = "linux", quests, blockedUntil = n
       await flush();
     },
     async advance(ms) { await this.advanceUntil(() => false, ms); },
-    async clientFetchesQuests() {
-      const r = handle("GET", "/quests/@me");
+    /** Discord's own client loads a quest list: the front account's, or a background one's. */
+    async clientFetchesQuests(user = currentUser) {
+      const r = handle("GET", "/quests/@me", undefined, user);
       await responseHook.h({ method: "GET", path: "/quests/@me", status: r.status, body: r.text(), json: r.json });
       await flush();
     },
@@ -245,12 +249,15 @@ function makeWorld({ settings = {}, platform = "linux", quests, blockedUntil = n
     setting(k, v) { overrides[k] = v; schema[k].onChange?.(v); },
     pressSetting(k) { schema[k].onPress(); },
     async switchAccount(id) { currentUser = id; accountSwitch(id); await flush(); },
+    /** Another account comes to the front, before Sunbird has told plugins (its ~1s settle). */
+    frontChangesTo(id) { currentUser = id; },
+    servers,
     async unload() { unload(); await flush(); },
   };
 }
 
-function quest(id, { task = "WATCH_VIDEO", target = 60, enrolledAgo = null, expiresIn = 86400e3, completed = false, claimed = false, reward = 4, name, app, orbs = 700 } = {}) {
-  const user_status = enrolledAgo == null ? null : { enrolled_at: iso(T0 - enrolledAgo * 1000), progress: {} };
+function quest(id, { task = "WATCH_VIDEO", target = 60, enrolledAgo = null, expiresIn = 86400e3, completed = false, claimed = false, reward = 4, name, app, orbs = 700, user = "1000" } = {}) {
+  const user_status = enrolledAgo == null ? null : { user_id: user, quest_id: id, enrolled_at: iso(T0 - enrolledAgo * 1000), progress: {} };
   if (completed) { user_status.completed_at = iso(T0 - 1000); user_status.progress[task] = { value: target }; }
   if (claimed) user_status.claimed_at = iso(T0 - 500);
   const taskConf = { type: task, target, ...(app ? { applications: [{ id: app }] } : {}) };
@@ -680,6 +687,57 @@ const SUNBIRD_PERMISSIONS = ["gateway", "rewrite", "gateway-send", "discord", "d
     const after = w.requests.slice(before);
     assert.strictEqual(after.filter(r => r.method === "POST").length, 0, JSON.stringify(after.map(r => r.path)));
     assert.ok(after.some(r => r.method === "GET"), "rescanned as the new account");
+  });
+
+  await test("account switch: the other account's quests never land on the board", async () => {
+    // Desktop keeps every signed-in account connected, and onResponse sees all of their requests.
+    const w = makeWorld({
+      quests: [quest("1", { completed: true, enrolledAgo: 100, name: "Done by A" })],
+      others: { "2000": [quest("1", { name: "Done by A" })] },
+      settings: ON,
+    });
+    await w.clientFetchesQuests();
+    await w.advance(5e3);
+    await w.switchAccount("2000");
+    await w.advance(5e3);
+    await w.clientFetchesQuests("1000"); // A's client, still signed in behind B
+    await w.advance(5e3);
+    w.pressSetting("board");
+    assert.ok(!/READY TO CLAIM/.test(w.boardText()), w.boardText());
+    assert.ok(/not accepted/i.test(w.boardText()), "B sees B's own state");
+    assert.strictEqual(w.requests.filter(r => r.user === "2000" && r.method === "POST").length, 0);
+  });
+
+  await test("account switch: a reply for another account stops the quest before the switch is told", async () => {
+    // Sunbird waits ~1s for a new front account to settle; requests in that gap go out as it.
+    const w = makeWorld({
+      quests: [quest("1", { enrolledAgo: 0, target: 600 })],
+      others: { "2000": [quest("1", { enrolledAgo: 0, target: 600, user: "2000" })] },
+      settings: ON,
+    });
+    await w.clientFetchesQuests();
+    await w.advance(30e3);
+    w.frontChangesTo("2000");
+    await w.advance(120e3);
+    const asB = w.requests.filter(r => r.user === "2000" && r.method === "POST");
+    assert.ok(asB.length <= 1, `stopped after the first reply for B, sent ${asB.length}`);
+  });
+
+  await test("a quest list that can't be traced to an account is re-fetched, not trusted", async () => {
+    const w = makeWorld({
+      quests: [quest("1", { completed: true, enrolledAgo: 100, name: "Mine to claim" })],
+      others: { "3000": [quest("1", { name: "Mine to claim" })] }, // never accepted: no user_id to go by
+      settings: ON,
+    });
+    await w.clientFetchesQuests();
+    await w.advance(60e3);
+    const gets = () => w.requests.filter(r => r.user === "1000" && r.method === "GET" && r.path === "/quests/@me").length;
+    const before = gets();
+    await w.clientFetchesQuests("3000");
+    await w.advance(5e3);
+    assert.ok(gets() > before, "fetched its own list as the account in front");
+    w.pressSetting("board");
+    assert.ok(/READY TO CLAIM/.test(w.boardText()), w.boardText());
   });
 
   await test("unload stops everything and removes buttons", async () => {
