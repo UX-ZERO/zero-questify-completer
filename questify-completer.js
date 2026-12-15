@@ -1,5 +1,5 @@
 // @description Completes Discord quests on desktop and mobile (video, games, activities) with a Quests board, Orb totals and ETAs
-// @version 3.1.1
+// @version 3.1.2
 // @author port of Equicord's Questify by Etorix, adapted and extended for Sunbird
 // @permissions discord http
 // @enabled false
@@ -23,7 +23,7 @@
 
 "use strict";
 
-const VERSION = "3.1.1";
+const VERSION = "3.1.2";
 const TAG = "[questify-completer]";
 const log = phoenix.log;
 const ui = phoenix.ui;
@@ -167,6 +167,8 @@ const latest = new Map();  // quest id -> newest quest object from Discord
 let queue = [];
 let busy = false;          // one quest at a time
 let halted = null;         // why automation stopped itself (a 401), until you press Start/Refresh
+let lastScan = 0;          // when our own /quests/@me last answered
+let rescanning = false;
 
 /**
  * A 401 means Discord rejected the session for that request. Other quest
@@ -272,6 +274,21 @@ function live(e) {
   return !e.cancelled && e.gen === generation && e.uid === uid && S.unlocked;
 }
 
+/**
+ * Whose quest data this is. Desktop keeps every signed-in account's client
+ * connected, and they all share one transport, so a quest list or progress
+ * reply can belong to an account that isn't in front. Discord stamps each
+ * user status with its user_id: "mine" when every stamp is ours, "other" when
+ * any isn't, "unknown" when nothing says (no quest has a status yet).
+ */
+function ownerOf(statuses) {
+  if (uid === null) return "unknown";
+  const ids = statuses.map(s => s?.user_id).filter(id => id != null).map(String);
+  if (ids.some(id => id !== uid)) return "other";
+  return ids.length ? "mine" : "unknown";
+}
+const listOwner = quests => ownerOf((Array.isArray(quests) ? quests : []).map(status));
+
 async function nap(ms, e) {
   while (ms > 0) {
     if (e && !live(e)) throw new Stopped();
@@ -312,7 +329,14 @@ async function api(method, path, body, e, { attempts = 5, onRateLimit } = {}) {
     }
     let json = null;
     try { json = res.json(); } catch { /* empty body */ }
-    if (res.ok) return json ?? {};
+    if (res.ok) {
+      if (e && path.startsWith("/quests/") && ownerOf([json?.user_status ?? json]) === "other") {
+        log.warn(TAG, `${path} answered for another account; stopping until the switch settles`);
+        stopAll("reply for another account");
+        throw new Stopped();
+      }
+      return json ?? {};
+    }
     if (res.status === 401) {
       haltForAuth(path);
       throw new Permanent("Discord answered 401 (unauthorized), so all quest automation stopped");
@@ -741,11 +765,18 @@ function reingest() { if (latest.size) ingest([...latest.values()]); }
 
 async function scan(source, manual = false) {
   if (!S.unlocked || halted) return false;
+  const gen = generation;
   try {
     const res = await phoenix.discord.get("/quests/@me");
+    if (gen !== generation) return false; // the account changed while it was in flight
+    lastScan = Date.now();
     if (res.status === 401) { haltForAuth("/quests/@me"); return false; }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = res.json();
+    if (listOwner(data?.quests) === "other") {
+      log.info(TAG, `scan (${source}): answered for another account, ignored`);
+      return false;
+    }
     readBlock(data);
     ingest(data?.quests, { manual });
     log.info(TAG, `scan (${source}): ${data?.quests?.length ?? 0} quests`);
@@ -1118,13 +1149,35 @@ phoenix.commands.register({
 
 // --- Wiring -----------------------------------------------------------------
 
+// Every signed-in account's client passes through this hook, not just the one
+// in front, so a list is only used when it's provably this account's. One that
+// can't be told apart is a cue to fetch our own, which goes out as the account
+// in front.
 phoenix.discord.onResponse({ method: "GET", pathPrefix: "/quests/@me" }, res => {
   if (res.status < 200 || res.status >= 300) return;
   const data = res.json();
-  if (!data) return;
-  readBlock(data);
-  if (Array.isArray(data.quests)) ingest(data.quests);
+  if (!data || !Array.isArray(data.quests)) return;
+  // Not returned: Discord's reply shouldn't wait on us learning the account.
+  void (async () => {
+    if (uid === null) await ready;
+    const who = listOwner(data.quests);
+    if (who === "other") return void log.debug(TAG, "ignored another signed-in account's quest list");
+    if (who === "unknown" && S.unlocked) return void rescanSoon();
+    readBlock(data);
+    ingest(data.quests);
+  })();
 });
+
+/** One scan of our own, at most every 15s, after the account in front has settled. */
+async function rescanSoon() {
+  if (rescanning || Date.now() - lastScan < 15000) return;
+  rescanning = true;
+  const gen = generation;
+  try {
+    await phoenix.sleep(1500); // longer than Sunbird takes to announce a switch
+    if (gen === generation) await scan("client fetch");
+  } finally { rescanning = false; }
+}
 
 async function learnAccount() {
   try {
@@ -1141,7 +1194,10 @@ function resetForAccount(newUid) {
   latest.clear();
   busy = false;
   uid = newUid;
+  halted = null;
   blockedUntil = Number(phoenix.storage.get(key("blockedUntil"))) || 0;
+  try { page?.close(); } catch {}
+  page = null;
   refreshButtons(true);
 }
 
@@ -1179,7 +1235,7 @@ async function background(gen) {
 
 mountButton();
 
-(async () => {
+const ready = (async () => {
   const id = await learnAccount();
   if (id && uid === null) {
     uid = id;

@@ -70,6 +70,12 @@ including the lockout on accepting quests, which is remembered across restarts. 
 stops at once if you lock the plugin, turn it off, or switch accounts, so nothing goes out
 as the wrong account.
 
+**Several accounts signed in?** Discord on desktop keeps every signed-in account connected,
+and the plugin can see all of their quest traffic. It only uses quest data stamped with the
+account in front, ignores the rest, and fetches its own list when it can't tell. If a
+quest reply ever comes back for a different account (for example, in the second before
+Sunbird announces a switch), it stops at once.
+
 ### Activity achievements
 
 Discord lets an activity's own server report quest progress. For these quests the plugin:
@@ -109,6 +115,9 @@ Refresh or Start. Other quest plugins have logged people out by carrying on afte
 
 **"os error 12150" on Windows** came from v3.1.0 and earlier sending an empty header,
 which Windows' HTTP stack rejects. Fixed in 3.1.1.
+
+**Quests from another account after switching** (shown as done or claimable when they
+weren't) came from 3.1.1 and earlier trusting every account's quest list. Fixed in 3.1.2.
 
 ## The Quests board
 
@@ -182,10 +191,10 @@ node test/harness.js questify-completer.js
 ```
 
 The harness runs the plugin against a mock Sunbird runtime, a fake quest server, a fake
-activity backend and a fake clock: 34 scenarios covering the plugin header (parsed the way
+activity backend and a fake clock: 37 scenarios covering the plugin header (parsed the way
 Sunbird reads it), pacing against a simulated "too fast" check, queue order, game
 heartbeats, the activity flow and its cleanup, the board's rows, Orb totals and ETAs,
-claiming (including captchas), Windows' empty-header quirk, heartbeats Discord ignores, halting on a 401, the header button, the now-playing panel, mobile, stop,
+claiming (including captchas), Windows' empty-header quirk, heartbeats Discord ignores, halting on a 401, several signed-in accounts, the header button, the now-playing panel, mobile, stop,
 unload, account switches and rate limits. CI runs it on
 every push. The fake servers model Discord's rules as other completers document them, so a
 pass means the logic does what it's meant to, not that Discord will accept it.
