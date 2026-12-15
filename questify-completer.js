@@ -2202,6 +2202,24 @@ function boardSections() {
       text: grouped.needs.slice(0, MAX_BOARD_QUESTS).map(entry => `${entry.name} — ${entry.error || entry.reason || "not eligible for automation"}`).join("\n"),
     });
 
+    const permanentFailures = grouped.needs.filter(
+      entry => entry.state === "failed" && entry.permanent
+    );
+
+    if (S.unlocked && permanentFailures.length) {
+      sections.push({
+        type: "buttons",
+        buttons: permanentFailures.slice(0, 10).map(entry => ({
+          label: `Retry ${entry.name.length > 22
+            ? entry.name.slice(0, 21) + "…"
+            : entry.name}`,
+          onPress() {
+            startQuest(entry.id);
+          },
+        })),
+      });
+    }
+
     const ignored = grouped.needs.filter(entry => entry.reason === "ignored");
     if (ignored.length) {
       sections.push({
@@ -2240,11 +2258,11 @@ function openBoard() {
   pageHandle = null;
 
   try {
-    pageHandle = ui.openPage({ title: "Questify Completer 3.2.0", sections: boardSections() });
+    pageHandle = ui.openPage({ title: `Questify Completer ${VERSION}`, sections: boardSections() });
   } catch (error) {
     log.warn(TAG, "quest board page unavailable; trying a sheet", String(error));
     try {
-      ui.showSheet({ title: "Questify Completer 3.2.0", text: statusText() });
+      ui.showSheet({ title: `Questify Completer ${VERSION}`, text: statusText() });
     } catch (fallbackError) {
       log.error(TAG, "could not open quest board", String(fallbackError));
       ui.toast("The quest board is unavailable on this Phoenix build.");
