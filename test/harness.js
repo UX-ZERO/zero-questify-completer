@@ -763,7 +763,7 @@ async function test(name, callback) {
     console.log(
       `FAIL  ${name}\n      ${error.stack
         .split("\n")
-        .slice(0, 4)
+        .slice(0, 8)
         .join("\n      ")}`
     );
   }
@@ -1059,7 +1059,7 @@ const SUNBIRD_PERMISSIONS = [
     );
 
     assert.ok(
-      /Go Live with someone watching/.test(middleStatus),
+      /use a real Go Live session with a viewer/.test(middleStatus),
       "stream quest explains itself"
     );
 
@@ -1569,7 +1569,7 @@ const SUNBIRD_PERMISSIONS = [
     );
 
     assert.ok(
-      /turn on Activities in Quest types/.test(await world.cmd("status"))
+      /enable Activities in Quest types/.test(await world.cmd("status"))
     );
   });
 
@@ -1792,26 +1792,26 @@ const SUNBIRD_PERMISSIONS = [
     );
 
     assert.ok(
-      /🔮 1,000 Orbs up for grabs/.test(board),
+      /🔮 1,000 Orbs in tracked quests/.test(board),
       `header orbs (300 + 500 + 200):\n${board}`
     );
 
     assert.ok(
-      /1 to claim/.test(board) &&
-        /2 in the queue/.test(board) &&
-        /1 needs you/.test(board),
+      /1 ready to claim/.test(board) &&
+        /2 queued or active/.test(board) &&
+        /1 need attention/.test(board),
       board
     );
 
     assert.ok(
-      /Everything queued is done in about \d/.test(board),
+      /Estimated remaining queue time: \d/.test(board),
       "total ETA"
     );
 
     assert.ok(/Up next/.test(board), "queue position shown");
 
     assert.ok(
-      /Stream it\s+—\s+stream quest: Go Live/.test(board),
+      /Stream it\s+—\s+stream quest: use a real Go Live session with a viewer/.test(board),
       "needs-you reason"
     );
 
@@ -1839,7 +1839,7 @@ const SUNBIRD_PERMISSIONS = [
     world.pressSetting("board");
 
     assert.ok(
-      /🔮 840 Orbs up for grabs/.test(world.boardText()),
+      /🔮 840 Orbs in tracked quests/.test(world.boardText()),
       world.boardText()
     );
   });
@@ -1871,7 +1871,7 @@ const SUNBIRD_PERMISSIONS = [
     world.pressSetting("board");
 
     assert.ok(
-      /Ready to start/.test(world.boardText()) &&
+      /ready to start/i.test(world.boardText()) &&
         /Manual mode/.test(world.boardText())
     );
 
@@ -1961,7 +1961,7 @@ const SUNBIRD_PERMISSIONS = [
     assert.ok(!/READY TO CLAIM/.test(world.boardText()), "claimed quest left the board");
 
     assert.ok(
-      /700 Orbs claimed with this plugin/.test(world.boardText())
+      /700 Orbs claimed/.test(world.boardText())
     );
   });
 
@@ -2016,7 +2016,7 @@ const SUNBIRD_PERMISSIONS = [
     world.pressSetting("board");
 
     assert.ok(
-      /Discord asked for a captcha/.test(world.boardText()),
+      /Discord requested a captcha/.test(world.boardText()),
       "reason stays on the card"
     );
 
@@ -2024,11 +2024,11 @@ const SUNBIRD_PERMISSIONS = [
     world.pressSetting("board");
 
     assert.ok(
-      /Discord asked for a captcha/.test(world.boardText()),
+      /Discord requested a captcha/.test(world.boardText()),
       "reason survives a refresh"
     );
 
-    await world.pressPage("Try again", "Captcha one");
+    await world.pressPage("Try claim again", "Captcha one");
     await world.advance(5e3);
 
     assert.ok(
@@ -2303,7 +2303,7 @@ const SUNBIRD_PERMISSIONS = [
     const status = await world.cmd("status");
 
     assert.ok(
-      /Needs you/.test(status) &&
+      /Need attention:\s*1/.test(status) &&
         /only count on Discord for Windows/.test(status),
       status
     );
@@ -2485,9 +2485,9 @@ const SUNBIRD_PERMISSIONS = [
 
     await world.clientFetchesQuests();
     await world.advance(30e3);
+    const before = world.requests.length;
     await world.switchAccount("2000");
 
-    const before = world.requests.length;
 
     await world.advance(120e3);
 
@@ -2713,7 +2713,7 @@ const SUNBIRD_PERMISSIONS = [
       0
     );
 
-    assert.ok(/locked for/.test(await world.cmd("status")));
+    assert.ok(/Enrollment lockout:/.test(await world.cmd("status")));
 
     assert.ok(
       [...world.storage.keys()].some(key =>
@@ -2754,7 +2754,7 @@ const SUNBIRD_PERMISSIONS = [
     );
 
     assert.ok(
-      /can run again/.test(
+      /may be queued again/.test(
         await world.cmd("unskip", { quest: "1" })
       )
     );
